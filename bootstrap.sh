@@ -63,7 +63,7 @@ readonly TELEMT_VERSION=3.5.16
 readonly TELEMT_SHA256=e6f46b2f3becf29bfd555cec8a059e429f7c082c1af402499b3a7940cf8ebd34
 readonly HYSTERIA_VERSION=v2.13.0
 readonly HYSTERIA_SHA256=907ba8c9693edb104b20582681fb7dc15639d5b64a9cbb616a7b539190a86691
-readonly MTPROXYL_INSTALLER_SHA256=0aff3ee572b2b66c38278630bf395d6361fe9257e9d469938d431f4e90c48c0b
+readonly MTPROXYL_INSTALLER_SHA256=034a2f57a4a0b73e35f34b3e5d25ea7aad93680c8aa8d1abf18954a724cf1552
 readonly AMNEZIA_PPA_FINGERPRINT=75C9DD72C799870E310542E24166F2C257290828
 
 readonly STAGES=(base awg panel hysteria telemt mtproxyl fail2ban)
@@ -545,7 +545,7 @@ verify_telemt() {
 stage_mtproxyl() {
   note "этап mtproxyl: MTProxyL только как набор host-фиксов (Reanimator + Zapret2)"
   local inst=/tmp/mtproxyl-install.sh
-  curl -fsSL -o "$inst" https://raw.githubusercontent.com/Liafanx/MTProxyL/main/install.sh
+  curl -fsSL -o "$inst" https://raw.githubusercontent.com/Liafanx/MTProxyL/4daf80442462137fac81c665725ba5955be75c00/install.sh
   local actual
   actual=$(sha256sum "$inst" | awk '{print $1}')
   [[ $actual == "$MTPROXYL_INSTALLER_SHA256" ]] || abort "sha256 установщика MTProxyL = $actual, ждали $MTPROXYL_INSTALLER_SHA256. Upstream изменился: сверьте вручную и поправьте пин — непроверенный скрипт от root не запускаем"
