@@ -13,8 +13,8 @@
 <article class="inspection"><span class="eyebrow">НОВЫЙ PEER</span>
   <form method="post" action="/users">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <label>Имя<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}" title="1-32 символа: латиница, цифры, дефис, подчёркивание"></label>
-    <label>Доступ до<input type="date" name="expires_at"></label>
+    <label>Имя<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}" title="1-32 символа: латиница, цифры, дефис, подчёркивание"><small class="field-help">1–32 символа: латиница, цифры, дефис или подчёркивание. Имя должно быть уникальным среди всех протоколов.</small></label>
+    <label>Доступ до<input type="date" name="expires_at"><small class="field-help">Необязательно. Пустое поле означает бессрочный доступ.</small></label>
     <button type="submit">Создать peer <span>→</span></button>
   </form>
   <p class="notice">Приватный ключ показывается один раз. Если конфигурация утеряна — создайте peer заново и удалите старый.</p>
@@ -39,9 +39,9 @@
 <article class="inspection"><span class="eyebrow">НОВАЯ ССЫЛКА HYSTERIA2</span>
   <form method="post" action="/hysteria">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <label>Имя<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}" title="1-32 символа: латиница, цифры, дефис, подчёркивание"></label>
-    <label>Пароль ссылки (пусто = сгенерировать)<input name="password" autocomplete="off" minlength="8"></label>
-    <label>Доступ до<input type="date" name="expires_at"></label>
+    <label>Имя<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}" title="1-32 символа: латиница, цифры, дефис, подчёркивание"><small class="field-help">1–32 символа. Имя должно быть уникальным среди всех протоколов.</small></label>
+    <label>Пароль ссылки (пусто = сгенерировать)<input name="password" autocomplete="off" minlength="8"><small class="field-help">Если оставить пустым, панель создаст случайный пароль. Минимум 8 символов при ручном вводе.</small></label>
+    <label>Доступ до<input type="date" name="expires_at"><small class="field-help">Необязательно. Пустое поле означает бессрочный доступ.</small></label>
     <button type="submit">Создать ссылку <span>→</span></button>
   </form>
   {% if hy2.info.error or not hy2.endpoint %}

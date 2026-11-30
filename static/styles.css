@@ -43,6 +43,9 @@ select:focus { outline:2px solid var(--acid); border-color:var(--ink); }
 .metrics .presence-offline { color:#8a392d; background:#f2e3de; border-color:#d0a49c; }
 .metrics .presence-detail { color:var(--muted); line-height:1.45; }
 
+/* Короткие пояснения к полям форм: без JavaScript и сторонних UI-библиотек. */
+.field-help { display:block; margin-top:.35rem; color:var(--muted); font:400 .72rem/1.45 Manrope,sans-serif; letter-spacing:0; text-transform:none; }
+
 /* Раздел MTProto: чекбоксы пула доменов и строка действий клиента. */
 .checkbox { display:flex; align-items:center; gap:.55rem; font-size:.78rem; font-weight:500; letter-spacing:0; text-transform:none; }
 .checkbox input[type=checkbox] { flex:0 0 auto; width:auto; margin:0; padding:0; accent-color:var(--ink); }

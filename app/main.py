@@ -545,6 +545,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "interface": None, "host_status": "HYSTERIA2 / СПРАВОЧНИК", "error": request.session.pop("flash", None)},
         )
 
+    @app.get("/help", response_class=HTMLResponse, response_model=None)
+    async def help_page(request: Request) -> HTMLResponse | RedirectResponse:
+        if not signed_in(request):
+            return redirect_login()
+        return templates.TemplateResponse(
+            request,
+            "help.html",
+            {"csrf": request.session["csrf"], "section": "help", "back": HOME_BACK,
+             "interface": None, "host_status": "СПРАВКА", "error": request.session.pop("flash", None)},
+        )
+
     @app.get("/hysteria/streams", response_class=HTMLResponse, response_model=None)
     async def hysteria_streams_page(request: Request, user: str = "") -> HTMLResponse | RedirectResponse:
         if not signed_in(request):

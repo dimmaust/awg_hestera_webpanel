@@ -280,7 +280,7 @@ def test_healthz_and_login_page(settings, harness) -> None:
 
 def test_protected_pages_redirect_when_signed_out(settings, harness) -> None:
     with TestClient(create_app(settings)) as client:
-        for path in ("/", "/users", "/users/config", "/services", "/backups", "/settings"):
+        for path in ("/", "/users", "/users/config", "/services", "/backups", "/settings", "/help"):
             response = client.get(path, follow_redirects=False)
             assert response.status_code == 303
             assert response.headers["location"] == "/login"
@@ -565,6 +565,7 @@ def test_every_section_carries_the_navigation(settings, harness) -> None:
         "/services": "AmneziaWG, прокси и Fail2ban",
         "/backups": "Бэкапы панели",
         "/settings": "Настройки",
+        "/help": "Справка по панели",
     }
     with client:
         for path, heading in sections.items():
@@ -576,11 +577,30 @@ def test_every_section_carries_the_navigation(settings, harness) -> None:
             assert page.text.count('class="active"') == 1
 
 
+def test_help_page_explains_core_operations_and_links_to_hysteria_reference(settings, harness) -> None:
+    client = signed_in_client(settings)
+    with client:
+        page = client.get("/help")
+    assert page.status_code == 200
+    assert "backup.key" in page.text
+    assert 'href="/docs/hysteria2-settings"' in page.text
+
+
+def test_hysteria_form_has_compact_field_hints(settings, harness) -> None:
+    client = signed_in_client(settings)
+    with client:
+        page = client.get("/hysteria")
+    assert page.status_code == 200
+    assert 'name="congestion"' in page.text
+    assert 'class="field-help"' in page.text
+    assert 'name="resolver_insecure"' in page.text
+
+
 def test_secondary_sections_link_back(settings, harness) -> None:
     client = signed_in_client(settings)
     with client:
         assert 'class="back"' not in client.get("/").text
-        for path in ("/users", "/mtproto", "/services", "/backups", "/settings"):
+        for path in ("/users", "/mtproto", "/services", "/backups", "/settings", "/help"):
             assert "На главную" in client.get(path).text
 
 

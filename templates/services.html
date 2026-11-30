@@ -64,7 +64,7 @@
         {% for jail in fail2ban.jails %}<option value="{{ jail.name }}">{{ jail.name }}</option>{% endfor %}
       </select>
     </label>
-    <label>Адрес<input name="ip" placeholder="203.0.113.9" required></label>
+    <label>Адрес<input name="ip" placeholder="203.0.113.9" required><small class="field-help">IPv4-адрес. Перед ручным баном убедитесь, что это не ваш адрес администратора и не адрес из ignoreip.</small></label>
     <button name="action" value="ban" type="submit" formnovalidate>Забанить</button>
     <button name="action" value="unban" type="submit" formnovalidate>Разбанить</button>
   </form>

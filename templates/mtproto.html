@@ -26,7 +26,7 @@
 <article class="inspection"><span class="eyebrow">НОВЫЙ КЛИЕНТ</span>
   <form method="post" action="/mtproto">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <label>Имя<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}" title="1-32 символа: латиница, цифры, дефис, подчёркивание"></label>
+    <label>Имя<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}" title="1-32 символа: латиница, цифры, дефис, подчёркивание"><small class="field-help">1–32 символа. Секрет и ссылку создаёт Telemt; имя должно быть уникальным среди протоколов.</small></label>
     <button type="submit">Создать клиента <span>→</span></button>
   </form>
   <p class="notice">Секрет генерирует движок, панель его не придумывает и не хранит: список клиентов живёт в конфиге телемет, поэтому ссылка всегда видна здесь столько, сколько живёт клиент. Имя не должно повторять peer AmneziaWG или ссылку Hysteria2 — одинаковые ярлыки путают оператора, а движок к тому же отказывает кодом 409 user_exists.</p>
@@ -68,7 +68,7 @@
 <article class="inspection wide"><span class="eyebrow">СМЕНА ПОДМЕННОГО ДОМЕНА</span>
   <form class="inline-form" method="post" action="/mtproto/domain">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <label>Новый домен<input name="domain" placeholder="example.com" required></label>
+    <label>Новый домен<input name="domain" placeholder="example.com" required><small class="field-help">Домен для новых ee-ссылок. Старые ссылки продолжат работать, только если их домен останется в пуле.</small></label>
     <label class="checkbox"><input type="checkbox" name="keep_previous" checked> Оставить прежний в пуле</label>
     <button type="submit">Записать и применить <span>→</span></button>
   </form>
@@ -91,7 +91,7 @@
   <p class="muted">В пуле нет прежних доменов: действителен только основной <code>{{ mt.censorship.tls_domain or '—' }}</code>.</p>
   <form class="inline-form" method="post" action="/mtproto/pool">
     <input type="hidden" name="csrf_token" value="{{ csrf }}">
-    <label>Записать в пул<input name="domains" placeholder="old.example.com" required></label>
+    <label>Записать в пул<input name="domains" placeholder="old.example.com" required><small class="field-help">Добавьте домен из ранее выданных ee-ссылок. Удаление домена из пула отключит ссылки, содержащие его.</small></label>
     <button type="submit">Применить пул <span>→</span></button>
   </form>
   <p class="notice">Эта форма заменяет пул целиком тем, что в ней стоит: при пустом списке панель отправит один домен, а когда доменов несколько — чекбоксы выше. Пул не влияет на основной домен и на новые ссылки, он только продлевает жизнь уже розданным.</p>
