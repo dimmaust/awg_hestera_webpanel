@@ -13,7 +13,7 @@ readonly LOG_FILE="/var/log/awg-panel-install.log"
 # The installer runs unattended over a non-tty ssh session.
 export DEBIAN_FRONTEND=noninteractive
 
-expose_firewall=0
+loopback_only=0
 with_fail2ban=0
 remote_unpack=""
 
@@ -25,10 +25,10 @@ die() { log "ERROR: $*"; exit 1; }
 
 usage() {
   cat <<'TEXT'
-Usage: install.sh [--expose-firewall] [--with-fail2ban]
+Usage: install.sh [--loopback-only] [--with-fail2ban]
 
-  --expose-firewall   bind the panel to 0.0.0.0 and open PANEL_PORT in ufw.
-                      Default is 127.0.0.1 plus an SSH tunnel.
+  --loopback-only     bind the panel to 127.0.0.1; use an SSH tunnel.
+                      Default is 0.0.0.0 (public interface).
   --with-fail2ban     install the sshd jail and (re)start fail2ban.
 TEXT
 }
@@ -45,7 +45,8 @@ require_platform() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --expose-firewall) expose_firewall=1 ;;
+      --loopback-only) loopback_only=1 ;;
+      --expose-firewall) loopback_only=0 ;; # backward compatibility
       --with-fail2ban) with_fail2ban=1 ;;
       -h|--help) usage; exit 0 ;;
       *) usage; die "unknown option $1" ;;
@@ -206,8 +207,10 @@ main() {
 
   local source bind initial_password port
   source=$(resolve_source)
-  bind=127.0.0.1
-  if [[ $expose_firewall -eq 1 ]]; then bind=0.0.0.0; fi
+  bind=0.0.0.0
+  if [[ $loopback_only -eq 1 ]]; then bind=127.0.0.1; fi
+  if [[ -n ${PANEL_BIND:-} ]]; then bind=$PANEL_BIND; fi
+  [[ $bind == 0.0.0.0 || $bind == 127.0.0.1 ]] || die "PANEL_BIND must be 0.0.0.0 or 127.0.0.1"
 
   if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; then
     log "Installing Docker Engine and Compose plugin from Ubuntu packages"
@@ -223,6 +226,11 @@ main() {
 
   if [[ -f "$APP_DIR/.env" ]]; then
     port=$(config_value PANEL_PORT "$APP_DIR/.env")
+    if grep -q '^PANEL_BIND=' "$APP_DIR/.env"; then
+      sed -i "s/^PANEL_BIND=.*/PANEL_BIND=$bind/" "$APP_DIR/.env"
+    else
+      printf 'PANEL_BIND=%s\n' "$bind" >> "$APP_DIR/.env"
+    fi
   else
     port=${PANEL_PORT:-$(find_port)}
     write_env_file "$port" "$bind"
@@ -233,7 +241,7 @@ main() {
   fi
   [[ -n ${port:-} ]] || die "PANEL_PORT is missing from $APP_DIR/.env"
 
-  if [[ $expose_firewall -eq 1 ]] && command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then
+  if [[ $bind == 0.0.0.0 ]] && command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then
     ufw allow "$port/tcp" comment 'AWG panel'
   fi
 
@@ -245,7 +253,12 @@ main() {
   wait_for_panel "$port"
   systemctl restart awg-panel-peers.service
 
-  log "Panel listens on ${bind}:${port}. Access it through an SSH tunnel unless you passed --expose-firewall"
+  if [[ $bind == 0.0.0.0 ]]; then
+    log "Panel listens on ${bind}:${port}. Open http://<server-public-ip>:${port} in a browser"
+    log "WARNING: panel HTTP has no TLS; use HTTPS reverse proxy for public production access"
+  else
+    log "Panel listens on ${bind}:${port}. Access through an SSH tunnel: ssh -L ${port}:127.0.0.1:${port} root@server"
+  fi
   log "Administrator login: ${ADMIN_LOGIN:-admin}"
   if [[ -n ${initial_password:-} ]]; then
     printf 'Administrator password: %s\n' "$initial_password"

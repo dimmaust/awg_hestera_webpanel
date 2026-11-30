@@ -396,7 +396,7 @@ def test_listener_checks_wait_for_the_process() -> None:
 def test_operator_ips_is_an_address_not_a_placeholder() -> None:
     """Подсказку `'<ваш egress>'` вставляют в команду буквально; в ignoreip она не защищает, а пустая."""
     body = code(func_body("stage_fail2ban"))
-    assert "[[ $entry =~ ^([0-9]{1,3}" in body, "формат OPERATOR_IPS не проверяется"
+    assert 'valid_operator_ip "$entry"' in body, "формат OPERATOR_IPS не проверяется"
     for text in (BOOTSTRAP, (ROOT / "README.md").read_text("utf-8")):
         assert "ваш egress" not in text, "плейсхолдер вместо адреса — его копируют в команду"
 
@@ -425,8 +425,9 @@ def test_fail2ban_stage_asks_for_the_operator_addresses_in_a_terminal() -> None:
     assert re.search(r'\[\[ -n \$OPERATOR_IPS \]\] \|\| abort', body), "пустой ответ опроса не остановил бы этап"
 
     ask = code(func_body("ask_operator_ips"))
-    assert re.search(r"while printf .*&& read -r entry", ask), "EOF в цикле адресов = бесконечный цикл"
-    assert "${OPERATOR_IPS:+$OPERATOR_IPS }" in ask, "ignoreip разбирает список через пробел, а не через запятую"
+    assert "IFS= read -r entry" in ask, "адреса не считываются одной строкой"
+    assert "IFS=', ' read -r -a addresses" in ask, "список нельзя разделить пробелом или запятой"
+    assert 'OPERATOR_IPS="${addresses[*]}"' in ask, "ответ не нормализуется для ignoreip"
 
     # значение из окружения оператор вправе написать и через запятую — в .local оно должно уйти пробелами
     body = code(func_body("stage_fail2ban"))
@@ -441,7 +442,7 @@ def test_the_survey_asks_and_never_guesses_the_operator_address() -> None:
     ask = code(func_body("ask_operator_ips"))
     for source in ("SSH_CLIENT", "who -m", "detect_egress", "operator_peer", "PUBLIC_HOST"):
         assert source not in ask, f"{source}: источник адреса вернулся в опрос"
-    assert re.search(r"while printf .*&& read -r entry", ask), "адреса не собираются вводом"
+    assert "IFS= read -r entry" in ask, "адреса не собираются вводом"
     assert "OPERATOR_IPS по опросу" in ask, "собранный список не виден в логе прогона"
     assert "detect_egress" not in BOOTSTRAP and "operator_peer" not in BOOTSTRAP, \
         "в скрипте живёт предположение об адресе оператора"
@@ -455,6 +456,7 @@ def test_the_full_run_ends_with_a_credentials_block() -> None:
     assert re.search(r'secret "пароль: \$\(cat "\$pwfile"\)"', body), "пароль не печатается"
     assert "must_change" in body, "нет предупреждения, что пароль надо сменить"
     assert re.search(r'sudo cat \$pwfile', body), "нет пути, где пароль перечитать позже"
+    assert "/etc/awg-panel/backup.key" in body, "нет напоминания сохранить ключ резервных копий вне VPS"
 
     panel = code(func_body("stage_panel"))
     assert panel.count("ADMIN_PASSWORD_FRESH=1") == 1, "флаг свежего пароля выставляется не там"
@@ -508,3 +510,45 @@ def test_bootstrap_is_executable_after_clone() -> None:
     if listing.returncode != 0:
         pytest.skip("нет git — режим файла проверить нечем")
     assert listing.stdout.split()[0] == "100755", "после клона sudo ./bootstrap.sh не запустится"
+
+
+def test_one_command_installer_downloads_source_without_git() -> None:
+    installer = (ROOT / "installer.sh").read_text("utf-8")
+    assert installer.startswith("#!/usr/bin/env bash\n")
+    assert "codeload.github.com/${REPO}/tar.gz/refs/heads/${BRANCH}" in installer
+    assert 'tar -tzf "$archive"' in installer, "архив не проверяется перед распаковкой"
+    assert '[[ -x "$unpack/bootstrap.sh"' in installer
+    assert ".awg-panel-managed-source" in installer, "повторный запуск не защищён от чужого каталога"
+    assert "git clone" not in installer and "git fetch" not in installer
+
+
+def test_system_updates_are_checked_before_installation_and_can_be_skipped() -> None:
+    check = code(func_body("check_system_updates"))
+    assert "apt-get update" in check
+    assert "apt-get -s full-upgrade" in check
+    assert "SYSTEM_UPDATE=skip" in check
+    assert "apt-get -y full-upgrade" in check
+    assert "/var/run/reboot-required" in check
+    base = code(func_body("stage_base"))
+    assert "apt-get -y full-upgrade" not in base, "base снова обновляет систему без согласия"
+    main = code(func_body("main"))
+    assert main.index("check_system_updates") < main.index('"stage_$s"'), "обновления проверяются после начала установки"
+
+
+def test_panel_is_public_by_default_and_loopback_is_opt_in() -> None:
+    assert re.search(r"^PANEL_EXPOSE=\$\{PANEL_EXPOSE:-1\}$", BOOTSTRAP, re.M)
+    panel = code(func_body("stage_panel"))
+    fail2ban = code(func_body("stage_fail2ban"))
+    assert "PANEL_EXPOSE == 0" in panel and "--loopback-only" in panel
+    assert "PANEL_EXPOSE == 0" in fail2ban and "--loopback-only" in fail2ban
+    assert re.search(r'ck "панель слушает внешний интерфейс"\s+waits_addr "0\.0\.0\.0:\$PANEL_PORT"',
+                     code(func_body("verify_panel"))), "публичная привязка по умолчанию не проверяется"
+    assert "PANEL_EXPOSE=0" in BOOTSTRAP, "нет возможности отключить публичную привязку"
+
+
+def test_standalone_panel_installer_is_public_by_default() -> None:
+    assert "loopback_only=0" in INSTALL
+    assert "--loopback-only) loopback_only=1" in INSTALL
+    assert "bind=0.0.0.0" in code(func_body("main", INSTALL))
+    assert '[[ $bind == 0.0.0.0 ]]' in code(func_body("main", INSTALL)), "UFW rule is not limited to public binding"
+    assert "PANEL_BIND=0.0.0.0" in (ROOT / ".env.example").read_text("utf-8")

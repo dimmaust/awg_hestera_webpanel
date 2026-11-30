@@ -31,7 +31,7 @@
 
 ## `.env` рядом с `docker-compose.yml` — только веб-слой
 
-`PANEL_PORT`, `PANEL_BIND` (по умолчанию `127.0.0.1`), `ADMIN_LOGIN`, `SESSION_SECRET` (≥ 32 символов),
+`PANEL_PORT`, `PANEL_BIND` (по умолчанию `0.0.0.0`; `127.0.0.1` ограничивает доступ SSH-туннелем), `ADMIN_LOGIN`, `SESSION_SECRET` (≥ 32 символов),
 `ADMIN_PASSWORD` (нужен лишь на первом старте), `AGENT_SOCKET`, `AGENT_TIMEOUT`, `AUDIT_LOG` (пусто →
 аудит пишется только в лог контейнера).
 

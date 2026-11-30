@@ -3,18 +3,21 @@
 # telemt (MTProto), MTProxyL Reanimator + Zapret2, fail2ban. По этапам, с проверкой
 # фактического состояния после каждого.
 #
-#   git clone https://github.com/dimmaust/awg_hestera_webpanel.git /root/awg-panel-src
-#   cd /root/awg-panel-src && sudo ./bootstrap.sh
+#   curl -fsSL https://raw.githubusercontent.com/dimmaust/awg_hestera_webpanel/main/installer.sh -o /tmp/awg-panel-installer.sh
+#   sudo bash /tmp/awg-panel-installer.sh
+#   sudo ./bootstrap.sh                            повторный запуск из /root/awg-panel-src
 #   sudo ./bootstrap.sh --check                 только чтение: отчёт по узлу, конфиги не меняются
 #   sudo ./bootstrap.sh --stage telemt          один этап (и его проверка)
 #   sudo ./bootstrap.sh --skip mtproxyl         пропустить этап
 #   sudo ./bootstrap.sh --force-config          пересоздать узловые конфиги (старые — в .bak)
 #
-#   OPERATOR_IPS можно не передавать: в терминале этап fail2ban спросит адреса для ignoreip по одному
-#   на строку (IPv4 или CIDR). Спрашивает, а не угадывает: узел не знает, с каких адресов в него входят
+#   OPERATOR_IPS можно не передавать: в терминале этап fail2ban спросит адреса для ignoreip одной
+#   строкой (IPv4 или CIDR через пробел/запятую). Спрашивает, а не угадывает: узел не знает, с каких адресов в него входят
 #   сегодня и завтра, и привязываться к адресу подключения не должен.
 #   Без терминала — из pipe или CI — спросить негде, и тогда OPERATOR_IPS обязателен: этап fail2ban
 #   отказывается стартовать, чтобы не оставить вас же под баном.
+#   SYSTEM_UPDATE=skip — пропустить обновление Ubuntu; SYSTEM_UPDATE=yes — установить обновления без вопроса.
+#   PANEL_EXPOSE=0 — ограничить веб-панель loopback и использовать SSH-туннель.
 #
 #   В конце полного прогона печатается блок доступа: адрес панели, логин, пароль (только если он
 #   создан этим прогоном), предупреждение обязательной смены и путь, где пароль можно перечитать.
@@ -38,6 +41,7 @@ readonly LOG_FILE=/var/log/awg-panel-bootstrap.log
 
 # ---------------------------------------------------------------- параметры узла
 PANEL_PORT=${PANEL_PORT:-44090}
+PANEL_EXPOSE=${PANEL_EXPOSE:-1}
 ADMIN_LOGIN=${ADMIN_LOGIN:-admin}
 AWG_IF=${AWG_IF:-awg0}
 AWG_PORT=${AWG_PORT:-42511}
@@ -49,6 +53,7 @@ TELEMT_PORT=${TELEMT_PORT:-443}
 TELEMT_API=${TELEMT_API:-127.0.0.1:9091}
 TLS_DOMAIN=${TLS_DOMAIN:-www.bing.com}
 OPERATOR_IPS=${OPERATOR_IPS:-}
+SYSTEM_UPDATE=${SYSTEM_UPDATE:-ask}
 UPLINK=${UPLINK:-}
 PUBLIC_HOST=${PUBLIC_HOST:-}
 FORCE_CONFIG=${FORCE_CONFIG:-0}
@@ -91,6 +96,7 @@ secret() { printf '  >>> %s\n' "$*"; }
 
 CHECK_ONLY=0
 CHECK_FAILS=0
+APT_METADATA_REFRESHED=0
 ck() { # ck <что проверяем> <проверка...> — в боевом прогоне непройденная проверка останавливает этап
   local what=$1; shift
   if [[ $CHECK_ONLY == 1 ]]; then
@@ -110,6 +116,87 @@ require_platform() {
   [[ $(dpkg --print-architecture) == amd64 ]] || abort "нужен amd64"
 }
 
+valid_operator_ip() {
+  python3 - "$1" <<'PY'
+import ipaddress
+import sys
+
+try:
+    if ipaddress.ip_network(sys.argv[1], strict=False).version != 4:
+        raise ValueError("IPv4 required")
+except ValueError:
+    raise SystemExit(1)
+PY
+}
+
+check_system_updates() {
+  local simulation summary upgraded newly_installed removed removals answer
+
+  case "$SYSTEM_UPDATE" in
+    ask|yes|skip) ;;
+    *) abort "SYSTEM_UPDATE должен быть ask, yes или skip" ;;
+  esac
+
+  note "проверка обновлений Ubuntu"
+  log "обновляю списки пакетов для точной проверки доступных обновлений"
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+  apt-get update
+  APT_METADATA_REFRESHED=1
+
+  simulation=$(LC_ALL=C apt-get -s full-upgrade) || abort "не удалось проверить доступные обновления apt"
+  summary=$(awk '/^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove/ { print; exit }' <<< "$simulation")
+  [[ -n $summary ]] || abort "не удалось разобрать результат apt-get -s full-upgrade"
+  read -r upgraded newly_installed removed < <(
+    sed -E 's/^([0-9]+) upgraded, ([0-9]+) newly installed, ([0-9]+) to remove.*/\1 \2 \3/' <<< "$summary"
+  )
+
+  if (( upgraded == 0 && newly_installed == 0 && removed == 0 )); then
+    pass "система обновлена: доступных обновлений нет"
+    return 0
+  fi
+
+  warn "система не полностью обновлена: $upgraded обновлений, $newly_installed новых пакетов, $removed удалений"
+  warn "рекомендуется обновить Ubuntu до установки VPN-компонентов. Пропуск возможен, но старые пакеты и ядро могут вызвать проблемы с зависимостями и DKMS."
+  removals=$(awk '/^Remv / { print "  " $2 }' <<< "$simulation")
+  if [[ -n $removals ]]; then
+    warn "apt планирует удалить следующие пакеты:"
+    while IFS= read -r answer; do warn "$answer"; done <<< "$removals"
+  fi
+
+  if [[ $SYSTEM_UPDATE == skip ]]; then
+    warn "обновление пропущено по SYSTEM_UPDATE=skip"
+    return 0
+  elif [[ $SYSTEM_UPDATE == yes ]]; then
+    answer=y
+  elif [[ -t 0 ]]; then
+    printf '\nОбновить систему сейчас? [Y/n]: '
+    read -r answer || answer=n
+    answer=${answer:-y}
+  else
+    answer=n
+    warn "нет интерактивного терминала — обновление не запускаю. Для принудительного обновления задайте SYSTEM_UPDATE=yes."
+  fi
+
+  case "${answer,,}" in
+    y|yes|д|да) ;;
+    *) warn "обновление системы пропущено по выбору оператора"; return 0 ;;
+  esac
+
+  if (( removed > 0 )) && [[ $SYSTEM_UPDATE != yes ]]; then
+    printf 'apt планирует удалить пакеты. Продолжить обновление? [y/N]: '
+    read -r answer || answer=n
+    case "${answer,,}" in y|yes|д|да) ;; *) warn "обновление отменено: apt планирует удаление пакетов"; return 0 ;; esac
+  fi
+
+  note "обновление Ubuntu"
+  apt-get -y full-upgrade
+  if [[ -e /var/run/reboot-required ]]; then
+    warn "обновления установлены, но ядро или системные компоненты требуют перезагрузки"
+    abort "перезагрузите VPS вручную, затем повторно запустите: sudo bash /root/awg-panel-src/bootstrap.sh"
+  fi
+  pass "обновления Ubuntu установлены"
+}
+
 detect_uplink() {
   [[ -n $UPLINK ]] || UPLINK=$(ip route show default | awk '/default/{print $5; exit}')
   [[ -n $UPLINK ]] || abort "не нашёл интерфейс по умолчанию — задайте UPLINK=eth0 и т.п."
@@ -123,14 +210,15 @@ detect_uplink() {
 # молча подставленный адрес — вечный пропуск без банов тому, кому он достанется из пула провайдера.
 ask_operator_ips() {
   local entry
-  printf '  Адреса для ignoreip fail2ban: IPv4 или CIDR, по одному на строку.\n'
-  printf '  Впишите те, с которых вы входите в панель и по SSH, и свою сеть целиком, если её банит.\n'
+  local -a addresses=()
+  printf '  Адреса для ignoreip fail2ban: IPv4 или CIDR.\n'
+  printf '  Впишите адреса входа по SSH и в панель через пробел или запятую в одной строке.\n'
   printf '  Узел их не угадывает: без белого списка второй неверный вход за час — бан на 30 минут,\n'
   printf '  а второй бан за сутки — навсегда, разблокировка только с консоли хостера.\n'
-  while printf '  ещё адрес: ' && read -r entry; do
-    [[ -n $entry ]] || break
-    OPERATOR_IPS="${OPERATOR_IPS:+$OPERATOR_IPS }$entry"
-  done
+  printf '  Ваши адреса: '
+  IFS= read -r entry || return 0
+  IFS=', ' read -r -a addresses <<< "$entry"
+  OPERATOR_IPS="${addresses[*]}"
   if [[ -n $OPERATOR_IPS ]]; then log "OPERATOR_IPS по опросу: $OPERATOR_IPS"; fi
   return 0
 }
@@ -261,8 +349,7 @@ stage_base() {
   # ответа, когда весь вывод apt уже спрятан в /dev/null — прогон выглядит зависшим на этапе base.
   # Режим a запрещает ему спрашивать и перезапускает службы самому.
   export NEEDRESTART_MODE=a
-  apt-get update -y >/dev/null
-  apt-get -y full-upgrade >/dev/null
+  if [[ $APT_METADATA_REFRESHED != 1 ]]; then apt-get update -y >/dev/null; fi
   apt-get install -y linux-headers-generic dkms build-essential openssl ca-certificates \
     curl iptables fail2ban uidmap make python3 python3-yaml gnupg git >/dev/null
   apt-get install -y "linux-headers-$(uname -r)" >/dev/null 2>&1 || \
@@ -394,8 +481,10 @@ stage_panel() {
   # создаётся строка администратора; install.sh сам вычёркивает его из .env и печатает
   # пароль лишь если он передан пустым — здесь он не пустой. umask 022 — как при ручном запуске:
   # установщик создаёт каталоги под контейнер, и его права не должны зависеть от этого скрипта.
+  local install_args=()
+  if [[ $PANEL_EXPOSE == 0 ]]; then install_args+=(--loopback-only); fi
   ( cd "$SRC_DIR" && umask 022 && ADMIN_LOGIN=$ADMIN_LOGIN ADMIN_PASSWORD="$(cat "$pwfile")" PANEL_PORT=$PANEL_PORT \
-      ./install.sh --expose-firewall )
+      ./install.sh "${install_args[@]}" )
   [[ -f $AGENT_CONF ]] || abort "install.sh не установил $AGENT_CONF"
   conf_set INTERFACE "$AWG_IF"
   conf_set INTERFACE_CONFIG "/etc/amnezia/amneziawg/${AWG_IF}.conf"
@@ -410,6 +499,11 @@ verify_panel() {
   ck "контейнер healthy"               panel_is_healthy
   ck "healthz 200 на 127.0.0.1:$PANEL_PORT" bash -c "test \$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PANEL_PORT/healthz) = 200"
   ck "страница входа 200"              bash -c "test \$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PANEL_PORT/login) = 200"
+  if [[ $PANEL_EXPOSE == 1 ]]; then
+    ck "панель слушает внешний интерфейс" waits_addr "0.0.0.0:$PANEL_PORT"
+  else
+    ck "панель доступна только через loopback" waits_addr "127.0.0.1:$PANEL_PORT"
+  fi
   ck "агент активен"                    unit_active awg-panel-agent
   ck "сокет агента есть"                 test -S /run/awg-panel/agent.sock
   ck "tmpfiles-декларация /run/awg-panel" test -e /etc/tmpfiles.d/awg-panel.conf
@@ -599,21 +693,23 @@ stage_fail2ban() {
   if [[ -z $OPERATOR_IPS ]]; then
     # Из pipe (ssh -T без pty, CI, `curl | bash`) спросить негде: read вернул бы EOF и этап
     # ушёл в бан-политику без белого списка. Поэтому без терминала — прежнее поведение.
-    [[ -t 0 ]] || abort "OPERATOR_IPS пуст, а stdin не терминал — спросить негде. Запустите ./bootstrap.sh в терминале: этап fail2ban спросит адреса для ignoreip по одному на строку. Или передайте явно: OPERATOR_IPS=203.0.113.10 sudo -E ./bootstrap.sh --stage fail2ban"
+    [[ -t 0 ]] || abort "OPERATOR_IPS пуст, а stdin не терминал — спросить негде. Запустите ./bootstrap.sh в терминале: этап fail2ban запросит адреса одной строкой. Или передайте явно: sudo env OPERATOR_IPS=203.0.113.10 ./bootstrap.sh --stage fail2ban"
     ask_operator_ips
   fi
-  [[ -n $OPERATOR_IPS ]] || abort "OPERATOR_IPS пуст. Без своего адреса в ignoreip первая опечатка с домашнего адреса = бан на 30 минут, второй бан за сутки = DROP навсегда. Возьмите адрес дома (curl -4 https://ifconfig.co) и повторите: OPERATOR_IPS=203.0.113.10 sudo -E ./bootstrap.sh --stage fail2ban"
+  [[ -n $OPERATOR_IPS ]] || abort "OPERATOR_IPS пуст. Без своего адреса в ignoreip первая опечатка с домашнего адреса = бан на 30 минут, второй бан за сутки = DROP навсегда. Возьмите адрес дома и повторите: sudo env OPERATOR_IPS=203.0.113.10 ./bootstrap.sh --stage fail2ban"
   # Значение из чужой подсказки вставляют буквально, вместе с угловыми скобками. В ignoreip такая
   # запись не запрещает бан, а просто ничего не игнорирует: оператор с maxretry=2 банит сам себя.
   local entry
   for entry in ${OPERATOR_IPS//,/ }; do
-    [[ $entry =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] ||
+    valid_operator_ip "$entry" ||
       abort "OPERATOR_IPS='$OPERATOR_IPS': '$entry' не IPv4 и не CIDR. Нужен ваш реальный egress-адрес, без скобок и слов"
   done
   # install.sh здесь — только ради jail-файлов, но он пересобирает контейнер и печатает строку
   # доступа: без этих переменных он отчитался бы «127.0.0.1:5000, login admin» про живую панель.
+  local install_args=(--with-fail2ban)
+  if [[ $PANEL_EXPOSE == 0 ]]; then install_args+=(--loopback-only); fi
   ( cd "$SRC_DIR" && umask 022 && ADMIN_LOGIN=$ADMIN_LOGIN PANEL_PORT=$PANEL_PORT \
-      ./install.sh --with-fail2ban --expose-firewall )
+      ./install.sh "${install_args[@]}" )
   # ignoreip — список через пробел; запятую в значение из окружения вставляют по привычке, и она
   # склеила бы два адреса в один неверный токен.
   OPERATOR_IPS=${OPERATOR_IPS//,/ }
@@ -656,7 +752,15 @@ print_access() {
   local pwfile=$SECRETS_DIR/admin-password.txt
   echo
   note "доступ к панели"
-  secret "адрес:  http://${PUBLIC_HOST}:${PANEL_PORT}/login"
+  if [[ $PANEL_EXPOSE == 1 ]]; then
+    secret "адрес:  http://${PUBLIC_HOST}:${PANEL_PORT}/login"
+    secret "веб-панель опубликована по HTTP без TLS; для защиты учётных данных нужен HTTPS"
+    secret "если у VPS есть внешний firewall провайдера, разрешите входящий TCP/$PANEL_PORT"
+  else
+    secret "панель доступна только через SSH-туннель (не опубликована в интернет)"
+    secret "команда: ssh -L ${PANEL_PORT}:127.0.0.1:${PANEL_PORT} root@${PUBLIC_HOST}"
+    secret "браузер: http://127.0.0.1:${PANEL_PORT}/login"
+  fi
   secret "логин:  ${ADMIN_LOGIN}"
   if [[ ! -s $pwfile ]]; then
     secret "пароль: не создавался (этап panel не выполнялся) — $pwfile пуст"
@@ -669,6 +773,9 @@ print_access() {
   fi
   secret "ВНИМАНИЕ: смените пароль при первом входе — пока must_change = 1, панель пускает только на /password."
   secret "Первоначальный пароль всегда можно перечитать с узла: sudo cat $pwfile (0600; в лог прогона он не писался)"
+  secret "backup.key: /etc/awg-panel/backup.key — обязательно скопируйте за пределы VPS"
+  secret "MTProto: создайте первого реального клиента в разделе MTProto, затем удалите служебного bootstrap"
+  secret "Zapret2: проверьте TCP window командой mtproxyl nft zapret2-wscale"
 }
 
 # ---------------------------------------------------------------- --check
@@ -678,7 +785,11 @@ do_check() {
   local s
   for s in "${STAGES[@]}"; do "verify_$s" || true; done
   note "что должно слушаться наружу"
-  echo "  ожидалось: tcp/22, tcp/$PANEL_PORT, tcp/$TELEMT_PORT, udp/$AWG_PORT, udp/$HY2_PORT"
+  if [[ $PANEL_EXPOSE == 1 ]]; then
+    echo "  ожидалось: tcp/22, tcp/$PANEL_PORT (все интерфейсы), tcp/$TELEMT_PORT, udp/$AWG_PORT, udp/$HY2_PORT"
+  else
+    echo "  ожидалось: tcp/22, tcp/$PANEL_PORT (127.0.0.1), tcp/$TELEMT_PORT, udp/$AWG_PORT, udp/$HY2_PORT"
+  fi
   ss -tulnp | grep -vE '127\.0\.0\.1|\[::1\]|127\.0\.0\.53' | sed 's/^/    /'
   note "сверка"
   echo "  ключи agent.conf (только имена): $(conf_keys)"
@@ -707,12 +818,14 @@ main() {
     shift
   done
   require_root; prepare_paths; require_platform; detect_uplink
+  [[ $PANEL_EXPOSE == 0 || $PANEL_EXPOSE == 1 ]] || abort "PANEL_EXPOSE должен быть 0 или 1"
   if [[ $mode == check ]]; then do_check; exit $?; fi
   [[ -z $only || " ${STAGES[*]} " == *" $only "* ]] || abort "нет этапа $only; есть: ${STAGES[*]}"
   local sk
   for sk in "${skip_list[@]:-}"; do
     [[ -z $sk || " ${STAGES[*]} " == *" $sk "* ]] || abort "нет этапа $sk в списке пропуска; есть: ${STAGES[*]}"
   done
+  if [[ -z $only ]]; then check_system_updates; fi
   log "узел $PUBLIC_HOST на $UPLINK: панель :$PANEL_PORT, awg udp/$AWG_PORT, hy2 udp/$HY2_PORT, mtproto tcp/$TELEMT_PORT"
   local s
   for s in "${STAGES[@]}"; do

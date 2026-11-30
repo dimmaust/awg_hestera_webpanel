@@ -1,6 +1,6 @@
 # Fail2ban: лестница банов, jail'ы и `/authenticate`
 
-Про то, как адреса для `ignoreip` собирает установщик — [`install.md`](install.md), про ручной бан
+Установщик принимает адреса для `ignoreip` одной строкой (IPv4/CIDR через пробел или запятую); детали — [`install.md`](install.md). Про ручной бан
 из раздела `/services` — [`interface.md`](interface.md).
 
 ## Лестница
