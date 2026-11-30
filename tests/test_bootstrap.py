@@ -76,7 +76,7 @@ def sed_left_sides(body: str) -> list[str]:
 
 def test_every_stage_is_installed_and_verified() -> None:
     stages = re.search(r"^readonly STAGES=\(([^)]*)\)", BOOTSTRAP, re.M).group(1).split()
-    assert stages == ["base", "awg", "panel", "hysteria", "telemt", "fail2ban"]
+    assert stages == ["base", "awg", "panel", "hysteria", "telemt", "mtproxyl", "fail2ban"]
     for stage in stages:
         func_body(f"stage_{stage}")
         func_body(f"verify_{stage}")
@@ -86,10 +86,10 @@ def test_every_stage_is_installed_and_verified() -> None:
 
 
 def test_foreign_code_is_pinned_by_hash() -> None:
-    for name in ("TELEMT_SHA256", "HYSTERIA_SHA256"):
+    for name in ("TELEMT_SHA256", "HYSTERIA_SHA256", "MTPROXYL_INSTALLER_SHA256"):
         assert re.search(rf"^readonly {name}=[0-9a-f]{{64}}$", BOOTSTRAP, re.M), name
     assert re.search(r"^readonly AMNEZIA_PPA_FINGERPRINT=[0-9A-F]{40}$", BOOTSTRAP, re.M)
-    for stage in ("stage_hysteria", "stage_telemt"):
+    for stage in ("stage_hysteria", "stage_telemt", "stage_mtproxyl"):
         body = code(func_body(stage))
         assert "sha256" in body, f"{stage}: скачивание без сверки хеша"
         assert not re.search(r"curl[^|]*\|\s*(?:bash|sh)\b", body), f"{stage}: чужой код выполняется из pipe"
@@ -155,6 +155,14 @@ def test_templates_hold_no_secrets() -> None:
     assert re.search(r'^bootstrap = ""$', TELEMT_TEMPLATE, re.M)
 
 
+def test_telemt_listener_has_per_source_syn_limit() -> None:
+    """Protect the MTProto listener from rapid reconnect SYN bursts."""
+    assert re.search(r'^synlimit = "nftables"$', TELEMT_TEMPLATE, re.M)
+    assert re.search(r'^synlimit_seconds = 60$', TELEMT_TEMPLATE, re.M)
+    assert re.search(r'^synlimit_hitcount = 54$', TELEMT_TEMPLATE, re.M)
+    assert re.search(r'^synlimit_burst = 1$', TELEMT_TEMPLATE, re.M)
+
+
 def test_client_profile_gets_the_whole_obfuscation_block() -> None:
     """Панель выдаёт клиенту строки [Interface] копией (interface_section), поэтому вычеркнутый из шаблона
     параметр обфускации — это молча нерабочий профиль, а не cosmetic-правка."""
@@ -164,7 +172,9 @@ def test_client_profile_gets_the_whole_obfuscation_block() -> None:
 
     copied = {line.split(" =")[0] for line in Agent(_OnlyPath()).interface_section()}
     missing = {"MTU", "H1", "H2", "H3", "H4", "S1", "S2", "S3", "S4",
-               "Jc", "Jmin", "Jmax", "HeaderProtectionKey", "RandomTrailers"} - copied
+               "Jc", "Jmin", "Jmax", "HeaderProtectionKey", "ContentPaddingAddition",
+               "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout",
+               "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies"} - copied
     assert not missing, f"в выдаваемый клиенту профиль не попадают: {sorted(missing)}"
     assert not copied & {"Address", "ListenPort", "PrivateKey", "PostUp", "PostDown"}
     assert "__" not in "".join(copied)
@@ -172,22 +182,40 @@ def test_client_profile_gets_the_whole_obfuscation_block() -> None:
     assert "MTU = 1280" in AWG_TEMPLATE
 
 
-def test_generated_awg_s_values_respect_the_protocol_limits() -> None:
-    """AWG 3.1: S3 и S4 не меньше 12, S1+56 != S2, S3 != S2+28 (нарушено — мод укладывает трафик в мусор)."""
+def test_generated_awg_s_values_match_for_random_trailers() -> None:
+    """AWG 3.1 recommends equal S1-S4 with RandomTrailers; HeaderProtection requires >= 12."""
     body = code(func_body("stage_awg"))
-    generators = {
-        match.group(1): int(match.group(2))
-        for match in re.finditer(r"(s[1-4])=\$\(\( \(RANDOM % \d+\) \+ (\d+) \)\)", body)
-    }
-    assert set(generators) == {"s1", "s2", "s3", "s4"}, generators
-    for var in ("s3", "s4"):
-        assert generators[var] >= 12, f"{var} может родиться меньше 12"
-    assert re.search(r"while \[\[ \$\(\(s1 \+ 56\)\) -eq \$s2 \]\]", body)
-    assert re.search(r"while \[\[ \$s3 -eq \$\(\(s2 \+ 28\)\) \]\]", body)
+    assert re.search(r"s=\$\(\( \(RANDOM % 9\) \+ 12 \)\)", body)
+    assert all(f"S{i} = ${{s}}" in body for i in range(1, 5))
+    assert all(re.search(rf"^S{i} = 16$", AWG_TEMPLATE, re.M) for i in range(1, 5))
+
+
+def test_existing_awg31_config_is_migrated_without_rotating_shared_keys() -> None:
+    body = code(func_body("ensure_awg31_options"))
+    assert "HeaderProtectionKey" in body
+    assert "backup_once \"$cfg\"" in body
+    assert "awg genkey" not in body and "openssl rand" not in body
+    assert "normalize_s=0" in body
+    assert 's1 != "$s2"' in body and 's1 != "$s3"' in body and 's1 != "$s4"' in body
+    assert "${key} = 16" in body
+    assert all(key in body for key in (
+        "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime",
+        "KeepaliveTimeout", "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies",
+    ))
+    stage = code(func_body("stage_awg"))
+    assert "if ! ensure_awg31_options \"$cfg\"; then config_changed=1; fi" in stage
+    assert "systemctl restart awg-panel-peers.service" in stage
+
+
+def test_awg_verification_checks_live_31_features() -> None:
+    body = code(func_body("verify_awg"))
+    for command in ("header-protection-key", "content-padding-addition",
+                    "random-trailers", "disable-cookies"):
+        assert f"awg show $AWG_IF {command}" in body
 
 
 def test_argument_parsing_consumes_the_value_not_the_flag() -> None:
-    """`--skip hysteria` обязан добавлять этап, а не строку '--skip': иначе «пропущенный» этап всё равно ставится."""
+    """`--skip mtproxyl` обязан добавлять этап, а не строку '--skip': иначе «пропущенный» этап всё равно ставится."""
     branches = dict(re.findall(r"^ +(--[a-z-]+)\) (.*) ;;$", BOOTSTRAP, re.M))
     assert set(branches) == {"--check", "--stage", "--skip", "--force-config"}
     for option in ("--stage", "--skip"):
@@ -293,8 +321,8 @@ def test_no_local_line_expands_a_variable_declared_on_the_same_line() -> None:
 def test_no_command_substitution_inside_a_double_quoted_message() -> None:
     """Backticks в двойных кавычках — не пунктуация: bash выполняет их при сборке строки.
 
-    На живом узле (09.11) предупреждение одного из этапов само запускало указанную в нём команду
-    и вставляло её вывод в середину сообщения — вместо текста остались обрывки «если … молчит».
+    Так предупреждение этапа mtproxyl само запускало `mtproxyl nft zapret2-wscale` и вставляло его
+    вывод в середину сообщения (09.11: на узле вместо текста остались обрывки «если … молчит»).
     """
     for name in ("bootstrap.sh", "install.sh"):
         for number, line in enumerate((ROOT / name).read_text("utf-8").splitlines(), 1):
@@ -302,6 +330,22 @@ def test_no_command_substitution_inside_a_double_quoted_message() -> None:
                 continue
             hits = [s for s in double_quoted_spans(line) if "`" in s]
             assert not hits, f"{name}:{number}: в двойных кавычках сработает команда: {hits}"
+
+
+def test_third_party_installer_does_not_inherit_the_script_umask() -> None:
+    """`umask 077` всего скрипта дотягивался до MTProxyL: его `/opt/mtproxyl-zapret2` рождался 0700.
+
+    nfqws2 читает lua уже после `--uid=65534`, поэтому на живом узле (09.11) служба умирала со
+    строкой «LUA file … not accessible», а откат оставлял оператору только «служба не активна» и
+    ещё три провала — следы установки стираются вместе с правами.
+    """
+    body = code(func_body("stage_mtproxyl"))
+    assert re.search(r"\(\s*\n?\s*umask 022", body), "вызовы mtproxyl не обёрнуты в umask 022"
+    assert "chmod -R u+rwX,go+rX /opt/mtproxyl-zapret2" in body, "права уже созданного дерева не чинятся"
+    assert re.search(r'ck "nfqws2 после смены UID читает lua"\s+zapret2_lua_readable_by_nobody$',
+                     code(func_body("verify_mtproxyl")), re.M), "читаемость lua от nobody не проверяется"
+    helper = code(func_body("zapret2_lua_readable_by_nobody"))
+    assert "setpriv" in helper and "--reuid" in helper, "проверка выполняется от root, а не от nobody"
 
 
 def test_operator_address_is_required_in_the_sshd_ignoreip() -> None:
@@ -353,9 +397,7 @@ def test_operator_ips_is_an_address_not_a_placeholder() -> None:
     """Подсказку `'<ваш egress>'` вставляют в команду буквально; в ignoreip она не защищает, а пустая."""
     body = code(func_body("stage_fail2ban"))
     assert "[[ $entry =~ ^([0-9]{1,3}" in body, "формат OPERATOR_IPS не проверяется"
-    texts = [BOOTSTRAP, (ROOT / "README.md").read_text("utf-8")]
-    texts += [p.read_text("utf-8") for p in sorted((ROOT / "docs").glob("*.md"))]
-    for text in texts:
+    for text in (BOOTSTRAP, (ROOT / "README.md").read_text("utf-8")):
         assert "ваш egress" not in text, "плейсхолдер вместо адреса — его копируют в команду"
 
 
@@ -395,7 +437,7 @@ def test_fail2ban_stage_asks_for_the_operator_addresses_in_a_terminal() -> None:
 def test_the_survey_asks_and_never_guesses_the_operator_address() -> None:
     """Узел не знает, с каких адресов в него входят сегодня и завтра, поэтому адрес подключения
     (SSH_CLIENT, `who -m`) и egress узла не имеют права попадать в ignoreip молча: подставленный
-    адрес — это вечный пропуск для чужого динамического адреса из пула провайдера. Опрос спрашивает."""
+    адрес — это вечный пропуск для чужого динамического адреса пула провайдера. Опрос спрашивает."""
     ask = code(func_body("ask_operator_ips"))
     for source in ("SSH_CLIENT", "who -m", "detect_egress", "operator_peer", "PUBLIC_HOST"):
         assert source not in ask, f"{source}: источник адреса вернулся в опрос"

@@ -3,14 +3,15 @@
 Что стоит за каждым признаком онлайн и почему карточка MTProto не хранится в базе —
 [`architecture.md`](architecture.md).
 
-## Шесть разделов
+## Семь разделов
 
 Общая навигация слева, возврат «← На главную» во вторичных страницах.
 
 | Раздел | Маршрут | Что показывает |
 | --- | --- | --- |
 | Обзор | `/` | AmneziaWG, интерфейс и UDP-порт, peer'ы в рантайме и в панели, «В СЕТИ СЕЙЧАС» по всем трём протоколам, MTProto, Fail2ban |
-| Пользователи | `/users` | оба протокола: AmneziaWG-профили и ссылки Hysteria2, создание, включить/выключить/удалить, смена пароля ссылки, срок доступа; у каждой карточки — бейдж «в сети / нет в сети / не было рукопожатия» с адресом клиента, возрастом рукопожатия и байтами |
+| Amnezia-WG | `/users` | профили AmneziaWG, создание, включение/выключение/удаление, QR и скачивание клиентской конфигурации |
+| Hysteria2 | `/hysteria` | учётные записи, ссылки и QR, enable/disable/delete/rotate, online-устройства, суточный и месячный учёт трафика, переход к TCP streams и форме конфигурации сервера |
 | MTProto | `/mtproto` | состояние движка (версия, юнит, аптайм), клиенты из `GET /v1/users` с бейджем «в сети» по `current_connections`, ee-ссылки по каждому домену пула и `dd`-ссылки, QR; создание, включить/выключить, ротация секрета, удаление (кнопки нет, пока клиент в движке один); смена подменного домена и пула прежних доменов |
 | Службы узла | `/services` | версия и рантайм AWG, юнит и клиенты `telemt`, счётчики каждого jail'а Fail2ban; список забаненных адресов свёрнут в «Показать (N)», разворачивается по клику, там же кнопки «Разбанить» и форма ручного бана |
 | Бэкапы | `/backups` | архивы из `BACKUP_DIR`, наличие БД и ключа шифрования, лимит хранения |
@@ -18,8 +19,10 @@
 
 ## Маршруты
 
-Профиль клиента и QR — `/users/config`, выдача файла — `/users/config/download`; Hysteria2 —
-`POST /hysteria`, `POST /hysteria/{id}/{enable|disable|delete|rotate}`, QR — `/hysteria/{id}/qr`;
+Профиль AmneziaWG и QR — `/users/config`, выдача файла — `/users/config/download`; Hysteria2 —
+`POST /hysteria`, `POST /hysteria/{id}/{enable|disable|delete|rotate}`, QR — `/hysteria/{id}/qr`,
+потоки — `GET /hysteria/streams`, параметры сервера — `POST /hysteria/config`, справочник —
+`GET /docs/hysteria2-settings`;
 MTProto — `POST /mtproto` (создание), `POST /mtproto/{name}/{enable|disable|delete|rotate}`,
 смена домена — `POST /mtproto/domain` с флагом `keep_previous`, пул прежних доменов —
 `POST /mtproto/pool`, QR — `/mtproto/{name}/qr?domain=<из пула>`; ручной бан — `POST /fail2ban`

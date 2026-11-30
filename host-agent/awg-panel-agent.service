@@ -13,7 +13,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/run/awg-panel /etc/amnezia/amneziawg
+ReadWritePaths=/run/awg-panel /etc/amnezia/amneziawg /etc/hysteria
 LimitNOFILE=1024
 
 [Install]

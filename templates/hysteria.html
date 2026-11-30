@@ -1,0 +1,119 @@
+{% extends "layout.html" %}
+{% block title %}Hysteria2 · AWG Console{% endblock %}
+{% block eyebrow %}HYSTERIA2 / УПРАВЛЕНИЕ{% endblock %}
+{% block heading %}Hysteria2{% endblock %}
+{% block aside_note %}<span class="updated">{{ config.listen or 'LISTEN —' }} · {{ hy2.info.service or 'hysteria-server' }}</span>{% endblock %}
+{% block panel %}
+{% if hy2.info.error or config.error %}<p class="warning"><span class="eyebrow">КОНФИГУРАЦИЯ УЗЛА</span>{{ hy2.info.error or config.error }}</p>{% endif %}
+{% if hy2_error %}<p class="warning"><span class="eyebrow">TRAFFIC STATS API</span>{{ hy2_error }}</p>{% endif %}
+<div class="metrics">
+  <article><span>СЛУЖБА</span><strong class="{{ 'ok' if hy2.info.state == 'active' else 'warn' }}">{{ (hy2.info.state or 'UNKNOWN') | upper }}</strong><small>версия сервера: {{ hy2.info.version or 'не определена' }}</small></article>
+  <article><span>КЛИЕНТЫ</span><strong>{{ links | length }}</strong><small>{{ links | selectattr('status', 'equalto', 'active') | list | length }} активных учётных записей</small></article>
+  <article><span>УСТРОЙСТВА ОНЛАЙН</span><strong class="{{ 'ok' if links | selectattr('live.state', 'equalto', 'online') | list | length else 'warn' }}">{{ links | selectattr('live.state', 'equalto', 'online') | list | length }}</strong><small>по Traffic Stats API /online</small></article>
+  <article><span>ТРАФИК СЕГОДНЯ</span><strong>{% set t = namespace(bytes=0) %}{% for row in today_totals %}{% set t.bytes = t.bytes + row.tx + row.rx %}{% endfor %}{{ t.bytes | filesizeformat(true) }}</strong><small>UTC {{ today }}</small></article>
+</div>
+
+<article class="inspection">
+  <span class="eyebrow">БЫСТРЫЙ ПЕРЕХОД</span>
+  <h2>Домен маскировки Hysteria2</h2>
+  <p>Текущий адрес: <code>{{ config.masquerade_proxy_url or 'не задан' }}</code></p>
+  <p><a href="#masquerade-config">Перейти к изменению домена маскировки →</a></p>
+</article>
+
+<article class="inspection">
+  <span class="eyebrow">АКТИВНЫЕ ПОТОКИ</span>
+  <h2>QUIC streams</h2>
+  <p>Список TCP-прокси потоков из <code>/dump/streams</code>. UDP forwarding этим endpoint не отображается.</p>
+  <a href="/hysteria/streams">Открыть мониторинг потоков →</a>
+</article>
+
+<article class="inspection">
+  <span class="eyebrow">УЧЁТНЫЕ ЗАПИСИ</span>
+  <h2>Пользователи Hysteria2</h2>
+  <form method="post" action="/hysteria">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <label>Имя<input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}"></label>
+    <label>Пароль (пусто — сгенерировать)<input name="password" autocomplete="off" minlength="8"></label>
+    <label>Доступ до<input type="date" name="expires_at"></label>
+    <button type="submit">Создать пользователя</button>
+  </form>
+  <p class="notice">Отключение, удаление и ротация пароля блокируют последующую авторизацию и вызывают Traffic Stats API <code>/kick</code> для немедленного завершения действующих сессий.</p>
+</article>
+<div class="metrics">
+  {% for client in links %}
+  <article>
+    <span class="{{ 'ok' if client.status == 'active' else 'warn' }}">{{ client.status | upper }}</span>
+    <strong>{{ client.name }}</strong>
+    <small>до {{ client.expires_at or 'бессрочно' }} · создан {{ client.created }} · подключение {{ client.used }}</small>
+    <span class="presence presence-{{ client.live.state }}">{{ client.live.badge }}</span>
+    <small class="presence-detail">{{ client.live.detail }}</small>
+    <code class="link">{{ client.link or 'ссылка недоступна' }}</code>
+    {% if client.link %}<small><a href="/hysteria/{{ client.id }}/qr">QR-код</a></small>{% endif %}
+    <form method="post" action="/hysteria/{{ client.id }}/{{ 'disable' if client.status == 'active' else 'enable' }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>{{ 'Отключить' if client.status == 'active' else 'Включить' }}</button></form>
+    <form method="post" action="/hysteria/{{ client.id }}/rotate" onsubmit="return confirm('Выпустить новый пароль и завершить старые сессии?')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Обновить пароль</button></form>
+    <form method="post" action="/hysteria/{{ client.id }}/delete" onsubmit="return confirm('Удалить пользователя и завершить его сессии?')"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button>Удалить</button></form>
+    <small><a href="/hysteria/streams?user={{ client.name }}">Потоки пользователя →</a></small>
+  </article>
+  {% else %}<article><strong>Пользователей пока нет</strong></article>{% endfor %}
+</div>
+
+<article class="inspection">
+  <span class="eyebrow">СТАТИСТИКА ТРАФИКА</span>
+  <h2>Накопленный трафик</h2>
+  <p class="notice">Данные собираются раз в {{ 30 }} секунд. Первый снимок после запуска задаёт базовый счётчик; уменьшение счётчика трактуется как перезапуск Hysteria2. Данные агрегируются по UTC.</p>
+  <h3>Сегодня · {{ today }}</h3>
+  <div class="metrics">
+    {% for row in today_totals %}<article><strong>{{ row.name }}</strong><small>↑ {{ row.tx | filesizeformat(true) }} · ↓ {{ row.rx | filesizeformat(true) }}</small></article>{% else %}<article><small>За сегодня пока нет накопленных дельт.</small></article>{% endfor %}
+  </div>
+  <h3>Текущий месяц · {{ month_start }} — {{ today }}</h3>
+  <div class="metrics">
+    {% for row in month_totals %}<article><strong>{{ row.name }}</strong><small>↑ {{ row.tx | filesizeformat(true) }} · ↓ {{ row.rx | filesizeformat(true) }}</small></article>{% else %}<article><small>За текущий месяц пока нет накопленных дельт.</small></article>{% endfor %}
+  </div>
+  <h3>Последние 30 дней</h3>
+  <table><thead><tr><th>UTC дата</th><th>TX</th><th>RX</th></tr></thead><tbody>
+    {% for row in history %}<tr><td>{{ row.day }}</td><td>{{ row.tx | filesizeformat(true) }}</td><td>{{ row.rx | filesizeformat(true) }}</td></tr>{% else %}<tr><td colspan="3">История пока пуста.</td></tr>{% endfor %}
+  </tbody></table>
+</article>
+
+<article class="inspection">
+  <span class="eyebrow">ПАРАМЕТРЫ СЕРВЕРА</span>
+  <h2>Конфигурация Hysteria2</h2>
+  <p><a href="/docs/hysteria2-settings">Справочник параметров: назначение, влияние и безопасные значения →</a></p>
+  {% if config.configured and not config.error %}
+  <p class="notice">Изменения сохраняются с резервной копией config.yaml. После записи выполняется restart systemd; при ошибке прежний конфиг восстанавливается. YAML будет сериализован заново: комментарии в файле не сохраняются. Порт, TLS, HTTP-auth, Traffic Stats API и Salamander остаются неизменными. URL сайта подмены можно изменить отдельно.</p>
+  <form method="post" action="/hysteria/config">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <h3 id="masquerade-config">Домен маскировки / сайт подмены (Masquerade)</h3>
+    <p class="notice">Режим reverse proxy: Hysteria отвечает на HTTP/3-запросы содержимым указанного сайта. Поддерживается один upstream URL; новое значение заменяет текущее. Пустое поле оставляет настройку без изменений.</p>
+    <label>URL сайта подмены<input type="url" name="masquerade_proxy_url" value="{{ config.masquerade_proxy_url }}" placeholder="https://example.com/" autocomplete="url"></label>
+    <label>Переписывать Host<select name="masquerade_rewrite_host"><option value="true" {{ 'selected' if config.masquerade_rewrite_host }}>Да</option><option value="false" {{ 'selected' if not config.masquerade_rewrite_host }}>Нет</option></select></label>
+    <p class="notice">При включённом Host rewrite upstream получает Host своего домена. Для большинства сайтов это необходимо. Допускаются только URL с http:// или https:// без логина, пароля и #fragment.</p>
+    <h3>Управление перегрузкой и пропускной способностью</h3>
+    <label>Congestion control<select name="congestion"><option value="bbr" {{ 'selected' if config.congestion == 'bbr' }}>BBR</option><option value="reno" {{ 'selected' if config.congestion == 'reno' }}>Reno</option></select></label>
+    <label>BBR profile<select name="bbr_profile"><option value="standard" {{ 'selected' if config.bbr_profile == 'standard' }}>Standard</option><option value="conservative" {{ 'selected' if config.bbr_profile == 'conservative' }}>Conservative</option><option value="aggressive" {{ 'selected' if config.bbr_profile == 'aggressive' }}>Aggressive</option></select></label>
+    <label>Bandwidth upload<input name="bandwidth_up" value="{{ config.bandwidth_up }}" placeholder="20mbps; пусто — без лимита"></label>
+    <label>Bandwidth download<input name="bandwidth_down" value="{{ config.bandwidth_down }}" placeholder="100mbps; пусто — без лимита"></label>
+    <h3>UDP и дополнительные функции</h3>
+    <label>UDP forwarding<select name="disable_udp"><option value="false" {{ 'selected' if not config.disable_udp }}>Разрешён</option><option value="true" {{ 'selected' if config.disable_udp }}>Запрещён</option></select></label>
+    <label>UDP idle timeout<input name="udp_idle_timeout" value="{{ config.udp_idle_timeout }}" required></label>
+    <label>Speed test<select name="speed_test"><option value="false" {{ 'selected' if not config.speed_test }}>Выключен</option><option value="true" {{ 'selected' if config.speed_test }}>Включён</option></select></label>
+    <label>Protocol sniffing<select name="sniff_enabled"><option value="false" {{ 'selected' if not config.sniff_enabled }}>Выключен</option><option value="true" {{ 'selected' if config.sniff_enabled }}>Включён</option></select></label>
+    <label>Sniff timeout<input name="sniff_timeout" value="{{ config.sniff_timeout }}" required></label>
+    <h3>QUIC</h3>
+    <label>Maximum idle timeout<input name="quic_max_idle_timeout" value="{{ config.quic_max_idle_timeout }}" required></label>
+    <label>Maximum incoming streams<input type="number" name="quic_max_incoming_streams" min="8" max="65535" value="{{ config.quic_max_incoming_streams }}" required></label>
+    <label>Path MTU discovery<select name="quic_disable_path_mtu_discovery"><option value="false" {{ 'selected' if not config.quic_disable_path_mtu_discovery }}>Включён</option><option value="true" {{ 'selected' if config.quic_disable_path_mtu_discovery }}>Отключён</option></select></label>
+    <h3>DNS resolver</h3>
+    <label>Resolver type<select name="resolver_type"><option value="system" {{ 'selected' if config.resolver_type == 'system' }}>Системный</option><option value="udp" {{ 'selected' if config.resolver_type == 'udp' }}>UDP</option><option value="tcp" {{ 'selected' if config.resolver_type == 'tcp' }}>TCP</option><option value="tls" {{ 'selected' if config.resolver_type == 'tls' }}>DNS over TLS</option><option value="https" {{ 'selected' if config.resolver_type == 'https' }}>DNS over HTTPS</option></select></label>
+    <label>Resolver address<input name="resolver_addr" value="{{ config.resolver_addr }}" placeholder="1.1.1.1:53"></label>
+    <label>Resolver timeout<input name="resolver_timeout" value="{{ config.resolver_timeout }}"></label>
+    <label>Resolver SNI (TLS/HTTPS)<input name="resolver_sni" value="{{ config.resolver_sni }}" placeholder="cloudflare-dns.com"></label>
+    <label>Skip resolver TLS verification<select name="resolver_insecure"><option value="false" {{ 'selected' if not config.resolver_insecure }}>Нет</option><option value="true" {{ 'selected' if config.resolver_insecure }}>Да</option></select></label>
+    <label>Новый Salamander password<input type="password" name="obfs_password" minlength="8" autocomplete="new-password" placeholder="Пусто — оставить текущий"></label>
+    <p class="warning">Смена Salamander password немедленно отключит совместимость всех ранее выданных ссылок. После смены нужно заново импортировать профили клиентов.</p>
+    <button type="submit" onclick="return confirm('Сохранить конфигурацию и перезапустить Hysteria2?')">Применить конфигурацию</button>
+  </form>
+  <p class="notice">TLS-сертификат и его SHA-256 pin: {{ hy2.info.pin_sha256 or 'не определён' }}. SNI: {{ hy2.info.sni or 'не задан' }}. Порт: {{ hy2.info.port or 'не определён' }}. Они остаются read-only, поскольку их изменение требует согласованного обновления ссылок и firewall.</p>
+  {% else %}<p class="warning">Конфигурация недоступна: {{ config.error or 'неизвестная ошибка' }}</p>{% endif %}
+</article>
+{% endblock %}

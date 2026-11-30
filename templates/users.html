@@ -1,7 +1,7 @@
 {% extends "layout.html" %}
-{% block title %}Пользователи · AWG Console{% endblock %}
-{% block eyebrow %}02 / VPN-ДОСТУП{% endblock %}
-{% block heading %}Пользователи{% endblock %}
+{% block title %}Amnezia-WG · AWG Console{% endblock %}
+{% block eyebrow %}02 / AMNEZIA-WG{% endblock %}
+{% block heading %}Amnezia-WG{% endblock %}
 {% block aside_note %}<span class="updated">В РАНТАЙМЕ: {{ awg.peers if awg.peers is not none else '—' }}</span>{% endblock %}
 {% block crumb_note %}<span class="muted">{{ awg.summary }} · в сети {{ live.awg_online }} из {{ live.awg_total }} AWG и {{ live.hy2_online }} из {{ live.hy2_total }} Hysteria2 · снимок узла в {{ live.taken_at }}</span>{% endblock %}
 {% block panel %}

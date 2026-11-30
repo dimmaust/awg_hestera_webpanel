@@ -8,6 +8,7 @@ import time
 from urllib import error as urlerror
 
 import pytest
+import yaml
 
 import host_agent
 from host_agent import Agent, AgentError, load_config, peer_document
@@ -26,10 +27,19 @@ Jmin = 50
 Jmax = 1000
 S1 = 153
 S2 = 104
+S3 = 127
+S4 = 125
 H1 = 1
 H2 = 2
 HeaderProtectionKey = 2DaQbwUbH3B8hxbGXQYUmmC5sD+ePlVkjKPaSK/0XXg=
+ContentPaddingAddition = 8-44
+RekeyAfterTime = 102-121
+RekeyTimeout = 4-7
+RejectAfterTime = 150-172
+KeepaliveTimeout = 8-16
+MaxHandshakeAttempts = 15-22
 RandomTrailers = on
+DisableCookies = on
 PostUp = iptables -A FORWARD -i %i -j ACCEPT
 PostDown = iptables -D FORWARD -i %i -j ACCEPT
 """
@@ -63,6 +73,7 @@ class FakeHost:
         self.runtime: dict[str, str] = {}
         self.calls: list[list[str]] = []
         self.fail_addconf = False
+        self.fail_restart_once = False
         self.dump = ""
         self.services: dict[str, str] = {"hysteria-server": "active"}
         self.bans: dict[str, list[str]] = {"sshd": ["203.0.113.9", "198.51.100.4"]}
@@ -89,8 +100,19 @@ class FakeHost:
         if tool == "ip":
             return IP_OUTPUT
         if tool == "systemctl":
+            if rest[0] == "restart":
+                if self.fail_restart_once:
+                    self.fail_restart_once = False
+                    raise AgentError("systemctl restart failed")
+                self.services[rest[1]] = "active"
+                return ""
+            if rest[0] == "show":
+                return "Sat 2026-11-28 12:00:00 UTC"
             assert rest[0] == "is-active", rest
             return self.services.get(rest[1], "inactive")
+        if tool == "hysteria":
+            assert rest == ["version"], rest
+            return "Version: v2.13.0"
         if tool == "openssl":
             assert rest[:2] == ["x509", "-noout"], rest
             return "SHA256 Fingerprint=03:10:A1:58:2F:F0:EE:6A:FF:70:A5:46:F2:EF:B6:17:5A:BD:64:18:D2:AC:30:13:BE:4D:A7:C1:00:B9:0D:AC"
@@ -192,8 +214,17 @@ def test_generated_config_carries_awg_fingerprint_but_not_server_secrets(config,
     result = Agent(config, run=host).handle({"operation": "create", "name": "tim"})
     client = result["config"]
 
-    for expected in ("Jc = 6", "Jmin = 50", "Jmax = 1000", "S1 = 153", "HeaderProtectionKey =", "MTU = 1280", "Endpoint = 192.0.2.10:1234"):
+    for expected in ("S1 = 153", "HeaderProtectionKey =", "RandomTrailers = on",
+                     "DisableCookies = on", "RekeyAfterTime =", "ContentPaddingAddition =",
+                     "MTU = 1280", "Endpoint = 192.0.2.10:1234"):
         assert expected in client
+    values = {line.split(" = ", 1)[0]: line.split(" = ", 1)[1]
+              for line in client.splitlines() if " = " in line}
+    assert 4 <= int(values["Jc"]) <= 10
+    assert 32 <= int(values["Jmin"]) <= 96
+    assert 700 <= int(values["Jmax"]) <= 1100
+    low, high = map(int, values["ContentPaddingAddition"].split("-"))
+    assert 8 <= low <= 16 and 32 <= high <= 64 and low < high
     for forbidden in ("ListenPort", "PostUp", "PostDown", "Address = 10.66.0.1"):
         assert forbidden not in client
     assert client.count("PrivateKey = ") == 1
@@ -513,6 +544,12 @@ def test_run_dir_of_agent_socket_is_created_before_units_start() -> None:
     assert "systemd-tmpfiles --create" in installer
 
 
+def test_hysteria_config_directory_is_writable_under_agent_sandbox() -> None:
+    root = Path(__file__).resolve().parents[1]
+    unit = (root / "host-agent" / "awg-panel-agent.service").read_text()
+    assert "/etc/hysteria" in unit.split("ReadWritePaths=", 1)[1].splitlines()[0]
+
+
 def test_ban_ladder_allows_two_failures_then_thirty_minutes() -> None:
     """Политика оператора от 06.11.2026: 2 неудачи → бан 1800 с, второй бан за сутки → -1."""
     root = Path(__file__).resolve().parents[1]
@@ -757,3 +794,182 @@ def test_settings_never_prints_the_stats_secret(config, host: FakeHost) -> None:
     assert report["hysteria_stats_url"] == "http://127.0.0.1:9999"
     assert report["hysteria_stats_secret_present"] is True
     assert "s3cret" not in json.dumps(report)
+
+
+def test_hy2_kick_uses_fixed_api_and_validates_names(config, host: FakeHost, monkeypatch) -> None:
+    node = stats_config(config)
+    calls = []
+
+    def fake(request, timeout=None):
+        calls.append((request.full_url, request.method, request.get_header("Authorization"), request.data, timeout))
+        return FakeResponse({})
+
+    monkeypatch.setattr(host_agent.urlrequest, "urlopen", fake)
+    report = Agent(node, run=host).handle({"operation": "hy2_kick", "names": ["anna", "boris"]})
+    assert report == {"kicked": ["anna", "boris"]}
+    assert calls[0][0:3] == ("http://127.0.0.1:9999/kick", "POST", "s3cret")
+    assert json.loads(calls[0][3]) == ["anna", "boris"]
+    assert "error" in Agent(node, run=host).handle({"operation": "hy2_kick", "names": ["bad name"]})
+
+
+def test_hy2_streams_filters_untrusted_fields(config, host: FakeHost, monkeypatch) -> None:
+    node = stats_config(config)
+
+    def fake(request, timeout=None):
+        return FakeResponse({"streams": [{"auth": "anna", "req_addr": "example.org:443", "tx": 12,
+                                           "rx": 34, "private": "must not escape"}]})
+
+    monkeypatch.setattr(host_agent.urlrequest, "urlopen", fake)
+    report = Agent(node, run=host).handle({"operation": "hy2_streams"})
+    assert report["streams"] == [{"state": None, "auth": "anna", "connection": None, "stream": None,
+                                   "req_addr": "example.org:443", "hooked_req_addr": None,
+                                   "tx": 12, "rx": 34, "initial_at": None, "last_active_at": None}]
+
+
+def test_hy2_config_apply_backups_and_restarts(config, host: FakeHost) -> None:
+    agent = Agent(config, run=host)
+    report = agent.handle({"operation": "hy2_apply_config", "config": {
+        "congestion": "reno", "bbr_profile": "standard", "bandwidth_up": "20mbps",
+        "bandwidth_down": "100mbps", "disable_udp": False, "udp_idle_timeout": "90s",
+        "speed_test": True, "sniff_enabled": True, "sniff_timeout": "3s",
+        "quic_max_idle_timeout": "45s", "quic_max_incoming_streams": 2048,
+        "quic_disable_path_mtu_discovery": True,
+        "resolver_type": "tls", "resolver_addr": "1.1.1.1:853", "resolver_timeout": "10s",
+        "resolver_sni": "cloudflare-dns.com", "resolver_insecure": False,
+    }})
+    assert report["applied"] is True
+    assert Path(report["backup"]).is_file()
+    changed = yaml.safe_load(config.hysteria_config.read_text())
+    assert changed["congestion"] == {"type": "reno"}
+    assert changed["bandwidth"] == {"up": "20mbps", "down": "100mbps"}
+    assert changed["sniff"] == {"enable": True, "timeout": "3s"}
+    assert changed["quic"]["maxIdleTimeout"] == "45s"
+    assert changed["quic"]["maxIncomingStreams"] == 2048
+    assert changed["quic"]["disablePathMTUDiscovery"] is True
+    assert changed["resolver"] == {"type": "tls", "tls": {
+        "addr": "1.1.1.1:853", "timeout": "10s", "sni": "cloudflare-dns.com", "insecure": False,
+    }}
+    assert changed["auth"]["http"]["url"].endswith("/authenticate")
+    assert changed["masquerade"]["proxy"]["url"] == "https://www.bing.com/"
+    assert host.calls[-2:] == [[str(config.systemctl_bin), "restart", "hysteria-server"],
+                               [str(config.systemctl_bin), "is-active", "hysteria-server"]]
+
+
+def test_hy2_config_can_replace_or_add_masquerade_proxy(config, host: FakeHost) -> None:
+    report = Agent(config, run=host).handle({"operation": "hy2_apply_config", "config": {
+        "masquerade_proxy_url": "https://example.org/landing", "masquerade_rewrite_host": False,
+    }})
+
+    assert report["applied"] is True
+    changed = yaml.safe_load(config.hysteria_config.read_text())
+    assert changed["masquerade"]["type"] == "proxy"
+    assert changed["masquerade"]["proxy"]["url"] == "https://example.org/landing"
+    assert changed["masquerade"]["proxy"]["rewriteHost"] is False
+
+
+def test_hy2_config_creates_masquerade_when_section_is_missing(config, host: FakeHost) -> None:
+    original = yaml.safe_load(config.hysteria_config.read_text())
+    original.pop("masquerade")
+    config.hysteria_config.write_text(yaml.safe_dump(original, sort_keys=False))
+
+    report = Agent(config, run=host).handle({"operation": "hy2_apply_config", "config": {
+        "masquerade_proxy_url": "https://[2001:db8::1]:8443/landing?lang=ru",
+        "masquerade_rewrite_host": True,
+    }})
+
+    assert report["applied"] is True
+    changed = yaml.safe_load(config.hysteria_config.read_text())
+    assert changed["masquerade"] == {"type": "proxy", "proxy": {
+        "url": "https://[2001:db8::1]:8443/landing?lang=ru", "rewriteHost": True,
+    }}
+
+
+def test_hy2_config_read_defaults_rewrite_host_to_false(config, host: FakeHost) -> None:
+    original = yaml.safe_load(config.hysteria_config.read_text())
+    original["masquerade"]["proxy"].pop("rewriteHost")
+    config.hysteria_config.write_text(yaml.safe_dump(original, sort_keys=False))
+
+    report = Agent(config, run=host).handle({"operation": "hy2_config"})
+
+    assert report["masquerade_proxy_url"] == "https://www.bing.com/"
+    assert report["masquerade_rewrite_host"] is False
+
+
+@pytest.mark.parametrize("url", ["ftp://example.org", "file:///etc/passwd", "https://user:pass@example.org/",
+                                  "https://example.org/#fragment", "not-a-url", "https:///missing-host",
+                                  "https://example.org:99999/"])
+def test_hy2_config_rejects_invalid_masquerade_url_without_writing(config, host: FakeHost, url: str) -> None:
+    before = config.hysteria_config.read_bytes()
+    report = Agent(config, run=host).handle({"operation": "hy2_apply_config", "config": {
+        "masquerade_proxy_url": url,
+    }})
+
+    assert "error" in report
+    assert config.hysteria_config.read_bytes() == before
+
+
+def test_hy2_config_waits_for_stats_api_after_restart(config, host: FakeHost, monkeypatch) -> None:
+    node = dataclasses.replace(config, hysteria_stats_url="http://127.0.0.1:9999", hysteria_stats_secret="secret")
+    attempts = 0
+
+    def delayed_api(request, timeout=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise urlerror.URLError("[Errno 111] Connection refused")
+        return FakeResponse({})
+
+    monkeypatch.setattr(host_agent.urlrequest, "urlopen", delayed_api)
+    report = Agent(node, run=host).handle({"operation": "hy2_apply_config", "config": {"congestion": "bbr"}})
+
+    assert report["applied"] is True
+    assert attempts == 3
+
+
+def test_hy2_config_rejects_invalid_values_without_writing(config, host: FakeHost) -> None:
+    before = config.hysteria_config.read_bytes()
+    report = Agent(config, run=host).handle({"operation": "hy2_apply_config", "config": {
+        "congestion": "untrusted", "udp_idle_timeout": "1; rm -rf /",
+    }})
+    assert "error" in report
+    assert config.hysteria_config.read_bytes() == before
+
+
+@pytest.mark.parametrize("timeout", ["1s", "601s", "500ms"])
+def test_hy2_config_rejects_udp_idle_timeout_outside_server_limits(config, host: FakeHost, timeout) -> None:
+    before = config.hysteria_config.read_bytes()
+    report = Agent(config, run=host).handle({"operation": "hy2_apply_config", "config": {
+        "udp_idle_timeout": timeout,
+    }})
+    assert "error" in report
+    assert config.hysteria_config.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", ["20mbps", "20 mbps", "20000kbps", "1 gb", "0"])
+def test_hy2_config_accepts_documented_bandwidth_formats(config, host: FakeHost, value) -> None:
+    report = Agent(config, run=host).handle({"operation": "hy2_apply_config", "config": {
+        "bandwidth_up": value, "bandwidth_down": "",
+    }})
+    assert report["applied"] is True
+
+
+@pytest.mark.parametrize("timeout,streams", [("1s", 1024), ("121s", 1024), ("30s", 7)])
+def test_hy2_config_rejects_quic_values_outside_hysteria_limits(config, host: FakeHost, timeout, streams) -> None:
+    before = config.hysteria_config.read_bytes()
+    report = Agent(config, run=host).handle({"operation": "hy2_apply_config", "config": {
+        "quic_max_idle_timeout": timeout, "quic_max_incoming_streams": streams,
+    }})
+    assert "error" in report
+    assert config.hysteria_config.read_bytes() == before
+
+
+def test_hy2_config_rolls_back_when_restart_fails(config, host: FakeHost) -> None:
+    before = config.hysteria_config.read_bytes()
+    host.fail_restart_once = True
+    report = Agent(config, run=host).handle({"operation": "hy2_apply_config", "config": {
+        "congestion": "reno", "bbr_profile": "standard", "bandwidth_up": "",
+        "bandwidth_down": "", "disable_udp": False, "udp_idle_timeout": "60s",
+        "speed_test": False, "sniff_enabled": False, "sniff_timeout": "2s",
+    }})
+    assert "previous config restored" in report["error"]
+    assert config.hysteria_config.read_bytes() == before

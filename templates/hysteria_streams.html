@@ -1,0 +1,25 @@
+{% extends "layout.html" %}
+{% block title %}Потоки Hysteria2 · AWG Console{% endblock %}
+{% block eyebrow %}HYSTERIA2 / МОНИТОРИНГ{% endblock %}
+{% block heading %}Активные потоки{% endblock %}
+{% block panel %}
+<meta http-equiv="refresh" content="15">
+<article class="inspection">
+  <form method="get" action="/hysteria/streams">
+    <label>Пользователь<input name="user" value="{{ selected_user }}" placeholder="Все пользователи"></label>
+    <button type="submit">Фильтровать</button>
+    <a href="/hysteria/streams">Сбросить</a>
+  </form>
+  {% if snapshot.error %}<p class="warning">{{ snapshot.error }}</p>{% else %}<p class="notice">Обновление каждые 15 секунд. Отображаются TCP proxy QUIC streams из Hysteria2 Traffic Stats API. UDP-сессии этим API не представлены.</p>{% endif %}
+  <strong>Потоков: {{ streams | length }}</strong>
+  <table><thead><tr><th>Пользователь</th><th>Состояние</th><th>Назначение</th><th>Определённый домен</th><th>TX</th><th>RX</th><th>Последняя активность</th></tr></thead><tbody>
+  {% for item in streams %}<tr>
+    <td>{{ item.auth or '—' }}</td><td>{{ item.state or '—' }}</td>
+    <td>{{ item.req_addr or '—' }}</td><td>{{ item.hooked_req_addr or '—' }}</td>
+    <td>{{ item.tx | filesizeformat(true) if item.tx is not none else '—' }}</td>
+    <td>{{ item.rx | filesizeformat(true) if item.rx is not none else '—' }}</td>
+    <td>{{ item.last_active_at or '—' }}</td>
+  </tr>{% else %}<tr><td colspan="7">Активных TCP-потоков нет.</td></tr>{% endfor %}
+  </tbody></table>
+</article>
+{% endblock %}

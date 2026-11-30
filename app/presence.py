@@ -84,6 +84,7 @@ class Presence:
         self.awg_peers: dict[str, dict] = {}
         self.hy2_clients: dict[str, dict] = {}
         self.hy2_configured = False
+        self.hy2_server_started_at: str | None = None
         self.mt_clients: dict[str, dict] = {}
         self.mt_configured = False
         self.errors: dict[str, str] = {}
@@ -122,6 +123,7 @@ class Presence:
             self.errors["hy2"] = str(stats["error"])
         else:
             self.errors.pop("hy2", None)
+            self.hy2_server_started_at = str(stats.get("server_started_at") or "") or None
             online = stats.get("online") or {}
             traffic = stats.get("traffic") or {}
             names = {str(name) for name in online} | {str(name) for name in traffic}
@@ -192,7 +194,7 @@ class Presence:
         return " · ".join(parts)
 
     def hy2_state(self, name: object) -> dict:
-        """Состояние клиента Hysteria2 по карте соединений сервера."""
+        """Состояние клиента Hysteria2 по числу активных экземпляров клиента (устройств)."""
         key = str(name or "")
         if not self.hy2_configured:
             return {"state": "unknown", "badge": BADGES["unknown"], "detail": self.errors.get("hy2", "нет Traffic Stats API")}
@@ -204,9 +206,9 @@ class Presence:
         if record and (record["tx"] or record["rx"]):
             traffic = f" · ↓ {human_bytes(record['tx'])} · ↑ {human_bytes(record['rx'])}"
         if connections > 0:
-            plural = "соединение" if connections == 1 else "соединения" if connections < 5 else "соединений"
+            plural = "устройство" if connections == 1 else "устройства" if connections < 5 else "устройств"
             return {"state": "online", "badge": BADGES["online"], "detail": f"{connections} {plural}{traffic}"}
-        return {"state": "offline", "badge": BADGES["offline"], "detail": f"нет соединений{traffic}"}
+        return {"state": "offline", "badge": BADGES["offline"], "detail": f"нет активных устройств{traffic}"}
 
     def mt_state(self, name: object) -> dict:
         """Состояние клиента MTProto по живой карте соединений движка.

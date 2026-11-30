@@ -1,7 +1,7 @@
 # Установка узла целиком и приёмка
 
 Документ описывает порядок действий для `bootstrap.sh` — установки всего стека на голую
-Ubuntu 22.04/24.04 `amd64` шестью этапами, — и чек-лист, по которому проверяют, что узел действительно работает.
+Ubuntu 22.04/24.04 `amd64` семью этапами, — и чек-лист, по которому проверяют, что узел действительно работает.
 Про сами параметры и механику разделов читай [`architecture.md`](architecture.md),
 [`config.md`](config.md) и [`interface.md`](interface.md).
 
@@ -47,7 +47,7 @@ OPERATOR_IPS=203.0.113.10 sudo -E ./bootstrap.sh            # без терми�
 внесённый адрес остаётся вечным пропуском без банов для того, кому он достанется из динамического пула
 провайдера. Поэтому список говорит человек, а не скрипт.
 
-Этапы идут в одном порядке: `base → awg → panel → hysteria → telemt → fail2ban`. После каждого —
+Этапы идут в одном порядке: `base → awg → panel → hysteria → telemt → mtproxyl → fail2ban`. После каждого —
 проверка фактического состояния (`ck`), а не кода возврата пакета; предупреждения (`warn`) считаются
 отдельно от провалов. Если этап упал, продолжайте с него же:
 
@@ -118,10 +118,12 @@ sudo cat /root/awg-panel-secrets/admin-password.txt
 | 6 | NAT и форвардинг | `iptables -t nat -S POSTROUTING`, `sysctl -n net.ipv4.ip_forward` | правило MASQUERADE на внешний интерфейс, `ip_forward = 1` |
 | 7 | Jail'ы Fail2ban | `fail2ban-client status sshd`, `… status awg-panel`, `… status awg-hy2` | все активны, `Currently banned: 0`, свой адрес в `ignoreip` |
 | 8 | Клиент AmneziaWG | профиль из `/users` → Amnezia/HeroKit → `awg show awg0 peers` | peer появился, `latest-handshakes` обновляется, `ping 10.66.0.1` из туннеля проходит |
-| 9 | Клиент Hysteria2 | ссылка из `/users` → Hysteria2-клиент | авторизация проходит, в аудите `HY2_AUTH_OK`; после «Выключить» — отказ |
-| 10 | Клиент MTProto | ee-ссылка из `/mtproto` → Telegram | бейдж «В СЕТИ» по `current_connections`, трафик идёт |
-| 11 | Бэкап | `systemctl start awg-panel-backup.service`, потом `ls -l /var/backups/awg-panel` | архив `0600`, расширение `.enc` |
-| 12 | Поведение после перезагрузки | `sudo reboot`, затем пункты 1–7 | всё поднялось само, панель себя не забанила |
+| 9 | Клиент Hysteria2 | создать пользователя в `/hysteria`, импортировать ссылку в клиент | авторизация проходит, online-статус появляется после подключения |
+| 10 | Traffic Stats | открыть `/hysteria/streams`, проверить счётчики на странице `/hysteria` | TCP streams отображаются отдельно; суточные дельты накапливаются после baseline |
+| 11 | Клиент MTProto | ee-ссылка из `/mtproto` → Telegram | бейдж «В СЕТИ» по `current_connections`, трафик идёт |
+| 12 | MTProxyL / Zapret2 | `mtproxyl status`, `systemctl is-active mtproxyl-zapret2` | режим Reanimator, служба Zapret2 active |
+| 13 | Бэкап | `systemctl start awg-panel-backup.service`, потом `ls -l /var/backups/awg-panel` | архив `0600`, расширение `.enc` |
+| 14 | Поведение после перезагрузки | `sudo reboot`, затем пункты 1–12 | все службы поднялись, панель себя не забанила |
 
 Пункт 11 обязателен: `awg-panel-backup.timer` срабатывает в 03:30, и без ручного прогона первый
 архив можно не дождаться. Ключ `/etc/awg-panel/backup.key` нужно скопировать с узла сразу — без него

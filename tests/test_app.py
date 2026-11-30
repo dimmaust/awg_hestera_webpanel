@@ -112,6 +112,18 @@ class Harness:
         }
         self.peers_payload: dict = {"interface": "awg0", "peers": [], "error": None}
         self.hy2_stats_payload: dict = {"configured": True, "online": {}, "traffic": {}, "error": None}
+        self.hy2_streams_payload: dict = {"configured": True, "streams": [], "error": None}
+        self.hy2_config_payload: dict = {
+            "configured": True, "error": None, "listen": ":43522", "congestion": "bbr",
+            "bbr_profile": "standard", "bandwidth_up": "", "bandwidth_down": "",
+            "disable_udp": False, "udp_idle_timeout": "60s", "speed_test": False,
+            "sniff_enabled": False, "sniff_timeout": "2s",
+            "quic_max_idle_timeout": "30s", "quic_max_incoming_streams": 1024,
+            "quic_disable_path_mtu_discovery": False, "resolver_type": "system",
+            "resolver_addr": "", "resolver_timeout": "4s", "resolver_sni": "", "resolver_insecure": False,
+            "masquerade_type": "proxy", "masquerade_proxy_url": "https://www.bing.com/",
+            "masquerade_rewrite_host": True,
+        }
         self.mtproto_payload: dict = {
             "configured": True,
             "reachable": True,
@@ -177,8 +189,14 @@ class Harness:
             if self.mt_error:
                 reply["error"] = self.mt_error
             return reply
-        if operation in {"fail2ban", "settings", "backups", "hysteria", "peers", "hy2_stats"}:
+        if operation in {"fail2ban", "settings", "backups", "hysteria", "peers", "hy2_stats",
+                         "hy2_streams", "hy2_config"}:
             return getattr(self, f"{operation}_payload")
+        if operation == "hy2_kick":
+            return {"kicked": payload.get("names", [])}
+        if operation == "hy2_apply_config":
+            self.hy2_config_payload.update(payload.get("config", {}))
+            return {"applied": True, "backup": "/etc/hysteria/config.yaml.test.bak"}
         if operation == "f2b":
             if self.f2b_error:
                 return {"error": self.f2b_error}
@@ -542,7 +560,7 @@ def test_every_section_carries_the_navigation(settings, harness) -> None:
     client = signed_in_client(settings)
     sections = {
         "/": "Состояние сервера",
-        "/users": "Пользователи",
+        "/users": "Amnezia-WG",
         "/mtproto": "Клиенты MTProto",
         "/services": "AmneziaWG, прокси и Fail2ban",
         "/backups": "Бэкапы панели",
@@ -787,8 +805,27 @@ def test_users_page_marks_who_is_connected_now(settings, harness) -> None:
     assert "presence-online" in body and "presence-never" in body
     assert ">В СЕТИ<" in body and "НЕ БЫЛО РУКОПОЖАТИЯ" in body
     assert "клиент 198.51.100.20:49204" in body
-    assert "2 соединения" in body
+    assert "2 устройства" in body
     assert "в сети 1 из 2 AWG и 1 из 1 Hysteria2" in body
+
+
+def test_hysteria_config_passes_masquerade_url_to_agent(settings, harness) -> None:
+    client = signed_in_client(settings)
+    with client:
+        response = client.post(
+            "/hysteria/config",
+            data={
+                "csrf_token": csrf_token(client),
+                "masquerade_proxy_url": "https://mask.example.org/path",
+                "masquerade_rewrite_host": "false",
+            },
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/hysteria"
+    assert harness.hy2_config_payload["masquerade_proxy_url"] == "https://mask.example.org/path"
+    assert harness.hy2_config_payload["masquerade_rewrite_host"] is False
 
 
 def test_users_page_warns_when_the_node_stops_answering(settings, harness) -> None:

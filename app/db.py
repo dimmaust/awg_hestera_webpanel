@@ -40,6 +40,22 @@ CREATE TABLE IF NOT EXISTS hysteria_user (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS hysteria_user_password
     ON hysteria_user(password);
+CREATE TABLE IF NOT EXISTS hy2_traffic_state (
+    name TEXT PRIMARY KEY,
+    tx INTEGER NOT NULL DEFAULT 0,
+    rx INTEGER NOT NULL DEFAULT 0,
+    sampled_at TEXT NOT NULL,
+    server_started_at TEXT
+);
+CREATE TABLE IF NOT EXISTS hy2_traffic_daily (
+    day TEXT NOT NULL,
+    name TEXT NOT NULL,
+    tx INTEGER NOT NULL DEFAULT 0,
+    rx INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, name)
+);
+CREATE INDEX IF NOT EXISTS hy2_traffic_daily_name_day
+    ON hy2_traffic_daily(name, day);
 """
 
 
@@ -59,6 +75,9 @@ def connect(path: Path) -> sqlite3.Connection:
 def initialize(path: Path, login: str, password_hash: str | None) -> None:
     with connect(path) as conn:
         conn.executescript(SCHEMA)
+        traffic_columns = {row[1] for row in conn.execute("PRAGMA table_info(hy2_traffic_state)")}
+        if "server_started_at" not in traffic_columns:
+            conn.execute("ALTER TABLE hy2_traffic_state ADD COLUMN server_started_at TEXT")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(vpn_user)")}
         for column in ("public_key", "address"):
             if column not in columns:

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # bootstrap.sh — установка всего стека узла с нуля: AmneziaWG, панель, Hysteria2,
-# telemt (MTProto), fail2ban. По этапам, с проверкой фактического состояния после каждого.
+# telemt (MTProto), MTProxyL Reanimator + Zapret2, fail2ban. По этапам, с проверкой
+# фактического состояния после каждого.
 #
 #   git clone https://github.com/dimmaust/awg_hestera_webpanel.git /root/awg-panel-src
 #   cd /root/awg-panel-src && sudo ./bootstrap.sh
-#
 #   sudo ./bootstrap.sh --check                 только чтение: отчёт по узлу, конфиги не меняются
 #   sudo ./bootstrap.sh --stage telemt          один этап (и его проверка)
-#   sudo ./bootstrap.sh --skip hysteria         пропустить этап
+#   sudo ./bootstrap.sh --skip mtproxyl         пропустить этап
 #   sudo ./bootstrap.sh --force-config          пересоздать узловые конфиги (старые — в .bak)
 #
 #   OPERATOR_IPS можно не передавать: в терминале этап fail2ban спросит адреса для ignoreip по одному
@@ -57,15 +57,16 @@ FORCE_CONFIG=${FORCE_CONFIG:-0}
 ADMIN_PASSWORD_FRESH=0
 
 # ---------------------------------------------------------------- пиннинг чужого кода
-# Версии закреплены под теми сборками, на которых проверялась интеграция. Менять — только
-# осознанно: если sha256 не совпал, скрипт останавливается и не запускает непроверенный код от root.
+# Версии и хеши закреплены для воспроизводимой установки. Менять — только после проверки
+# совместимости и обновления соответствующих регрессионных тестов.
 readonly TELEMT_VERSION=3.5.16
 readonly TELEMT_SHA256=e6f46b2f3becf29bfd555cec8a059e429f7c082c1af402499b3a7940cf8ebd34
 readonly HYSTERIA_VERSION=v2.13.0
 readonly HYSTERIA_SHA256=907ba8c9693edb104b20582681fb7dc15639d5b64a9cbb616a7b539190a86691
+readonly MTPROXYL_INSTALLER_SHA256=0aff3ee572b2b66c38278630bf395d6361fe9257e9d469938d431f4e90c48c0b
 readonly AMNEZIA_PPA_FINGERPRINT=75C9DD72C799870E310542E24166F2C257290828
 
-readonly STAGES=(base awg panel hysteria telemt fail2ban)
+readonly STAGES=(base awg panel hysteria telemt mtproxyl fail2ban)
 
 # ---------------------------------------------------------------- служебное
 # umask — состояние процесса, а не запись на узел: он нужен и для tee-лога, который создаётся
@@ -135,7 +136,7 @@ ask_operator_ips() {
 }
 
 # Значения Authorization берутся из agent.conf по имени ключа и подаются curl через --config из
-# process substitution: токен не попадает ни в argv (видно в ps), ни в вывод.
+# process substitution: токен не попадает ни в argv (видно в ps), ни в вывод. Тот же приём, что в §13.3.
 token_url_code() { # <ключ agent.conf> <url>
   local token
   token=$(sed -n "s/^$1=//p" "$AGENT_CONF" | tail -n1)
@@ -193,6 +194,65 @@ conf_keys() { grep -oE '^[A-Z0-9_]+=' "$AGENT_CONF" | tr -d '=' | sort | tr '\n'
 restart_agent() { systemctl restart awg-panel-agent.service; sleep 1; unit_active awg-panel-agent; }
 backup_once() { [[ -s $1 ]] && { cp -a "$1" "$1.bak-$(date +%Y%m%d-%H%M%S)"; warn "было — сохранил копию $1.bak-*"; } || true; }
 
+# Дополнить существующий AWG 3.1 конфиг, сохранив ключи и нормализовав несовместимые S-префиксы.
+ensure_awg31_options() {
+  local cfg=$1 key value missing=0 normalize_s=0 s1 s2 s3 s4
+  grep -qE '^HeaderProtectionKey[[:space:]]*=[[:space:]]*[A-Za-z0-9+/]{43}=$' "$cfg" ||
+    abort "$cfg не содержит корректный HeaderProtectionKey; автоматическая миграция без смены профилей невозможна"
+  for key in S1 S2 S3 S4; do
+    value=$(sed -n "s/^${key}[[:space:]]*=[[:space:]]*//p" "$cfg" | tail -n1)
+    [[ $value =~ ^[0-9]+$ ]] && (( value >= 12 )) ||
+      abort "$cfg: $key должен быть числом не меньше 12 при включённом HeaderProtectionKey"
+    printf -v "s${key#S}" '%s' "$value"
+  done
+  # RandomTrailers can make a packet match the wrong S1/S2/S3 classifier when
+  # the prefixes differ. Amnezia recommends equal S1-S4 in this mode.
+  # Keep the shared HPK and peer keys; normalize only the framing values.
+  if [[ $s1 != "$s2" || $s1 != "$s3" || $s1 != "$s4" ]] ||
+     (( s1 > 64 || s2 > 64 || s3 > 64 || s4 > 32 )); then
+    normalize_s=1
+  fi
+  for key in ContentPaddingAddition RekeyAfterTime RekeyTimeout RejectAfterTime KeepaliveTimeout MaxHandshakeAttempts RandomTrailers DisableCookies; do
+    grep -qE "^${key}[[:space:]]*=" "$cfg" || missing=1
+  done
+  for key in ContentPaddingAddition RekeyAfterTime RekeyTimeout RejectAfterTime KeepaliveTimeout MaxHandshakeAttempts; do
+    grep -qE "^${key}[[:space:]]*=[[:space:]]*(0|0-0)$" "$cfg" && missing=1
+  done
+  grep -qEi '^RandomTrailers[[:space:]]*=[[:space:]]*(off|false|0)$' "$cfg" && missing=1
+  grep -qEi '^DisableCookies[[:space:]]*=[[:space:]]*(off|false|0)$' "$cfg" && missing=1
+  if (( normalize_s == 1 )); then missing=1; fi
+  (( missing == 1 )) || return 0
+
+  backup_once "$cfg"
+  cp -a "$cfg" "$cfg.tmp"
+  grep -qE '^ContentPaddingAddition[[:space:]]*=' "$cfg.tmp" || printf '\nContentPaddingAddition = 8-44\n' >> "$cfg.tmp"
+  grep -qE '^RekeyAfterTime[[:space:]]*=' "$cfg.tmp" || printf 'RekeyAfterTime = 102-121\n' >> "$cfg.tmp"
+  grep -qE '^RekeyTimeout[[:space:]]*=' "$cfg.tmp" || printf 'RekeyTimeout = 4-7\n' >> "$cfg.tmp"
+  grep -qE '^RejectAfterTime[[:space:]]*=' "$cfg.tmp" || printf 'RejectAfterTime = 150-172\n' >> "$cfg.tmp"
+  grep -qE '^KeepaliveTimeout[[:space:]]*=' "$cfg.tmp" || printf 'KeepaliveTimeout = 8-16\n' >> "$cfg.tmp"
+  grep -qE '^MaxHandshakeAttempts[[:space:]]*=' "$cfg.tmp" || printf 'MaxHandshakeAttempts = 15-22\n' >> "$cfg.tmp"
+  grep -qE '^RandomTrailers[[:space:]]*=' "$cfg.tmp" || printf 'RandomTrailers = on\n' >> "$cfg.tmp"
+  grep -qE '^DisableCookies[[:space:]]*=' "$cfg.tmp" || printf 'DisableCookies = on\n' >> "$cfg.tmp"
+  if (( normalize_s == 1 )); then
+    for key in S1 S2 S3 S4; do
+      sed -i -E "s/^${key}[[:space:]]*=.*/${key} = 16/" "$cfg.tmp"
+    done
+  fi
+  sed -i -E \
+    -e 's/^ContentPaddingAddition[[:space:]]*=[[:space:]]*(0|0-0)$/ContentPaddingAddition = 8-44/' \
+    -e 's/^RekeyAfterTime[[:space:]]*=[[:space:]]*(0|0-0)$/RekeyAfterTime = 102-121/' \
+    -e 's/^RekeyTimeout[[:space:]]*=[[:space:]]*(0|0-0)$/RekeyTimeout = 4-7/' \
+    -e 's/^RejectAfterTime[[:space:]]*=[[:space:]]*(0|0-0)$/RejectAfterTime = 150-172/' \
+    -e 's/^KeepaliveTimeout[[:space:]]*=[[:space:]]*(0|0-0)$/KeepaliveTimeout = 8-16/' \
+    -e 's/^MaxHandshakeAttempts[[:space:]]*=[[:space:]]*(0|0-0)$/MaxHandshakeAttempts = 15-22/' \
+    -e 's/^RandomTrailers[[:space:]]*=[[:space:]]*(off|false|0)$/RandomTrailers = on/I' \
+    -e 's/^DisableCookies[[:space:]]*=[[:space:]]*(off|false|0)$/DisableCookies = on/I' "$cfg.tmp"
+  mv "$cfg.tmp" "$cfg"
+  chmod 600 "$cfg"
+  log "параметры AWG 3.1 приведены к совместимой конфигурации в $cfg; PrivateKey и HeaderProtectionKey сохранены; при необходимости S1..S4 выровнены в 16"
+  return 1 # конфиг изменён: работающий интерфейс нужно перезапустить
+}
+
 # ---------------------------------------------------------------- этап base
 stage_base() {
   note "этап base: пакеты, заголовки ядра под DKMS, форвардинг и буферы"
@@ -204,7 +264,7 @@ stage_base() {
   apt-get update -y >/dev/null
   apt-get -y full-upgrade >/dev/null
   apt-get install -y linux-headers-generic dkms build-essential openssl ca-certificates \
-    curl iptables fail2ban uidmap make python3 gnupg git >/dev/null
+    curl iptables fail2ban uidmap make python3 python3-yaml gnupg git >/dev/null
   apt-get install -y "linux-headers-$(uname -r)" >/dev/null 2>&1 || \
     warn "заголовков точно под $(uname -r) нет: после обновления ядра нужен reboot (по согласию) и повтор --stage awg"
   printf 'net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\n' > /etc/sysctl.d/99-awg-forward.conf
@@ -255,22 +315,21 @@ stage_awg() {
   fi
   printf 'amneziawg\n' > /etc/modules-load.d/amneziawg.conf
 
-  local cfg=/etc/amnezia/amneziawg/${AWG_IF}.conf tpl="$SRC_DIR/host-agent/amneziawg/awg0.conf.example"
+  local cfg=/etc/amnezia/amneziawg/${AWG_IF}.conf tpl="$SRC_DIR/host-agent/amneziawg/awg0.conf.example" config_changed=0
   install -d -m 700 /etc/amnezia/amneziawg
   if [[ -s $cfg && $FORCE_CONFIG != 1 ]]; then
     log "$cfg уже есть — не трогаю (пересоздание: --force-config)"
+    if ! ensure_awg31_options "$cfg"; then config_changed=1; fi
   else
     [[ -f $tpl ]] || abort "нет шаблона $tpl"
     backup_once "$cfg"
-    local priv hpk s1 s2 s3 s4
+    local priv hpk s
     priv=$(awg genkey)
     hpk=$(openssl rand -base64 32)
-    # Ограничения AWG 3.1: S1+56 != S2, S3 != S2+28, S3/S4 >= 12, H1..H4 = 1..4, Jc <= 122.
-    s1=$(( (RANDOM % 136) + 15 )); s2=$(( (RANDOM % 136) + 15 ))
-    while [[ $((s1 + 56)) -eq $s2 ]]; do s2=$(( (RANDOM % 136) + 15 )); done
-    s3=$(( (RANDOM % 139) + 12 ))
-    while [[ $s3 -eq $((s2 + 28)) ]]; do s3=$(( (RANDOM % 139) + 12 )); done
-    s4=$(( (RANDOM % 139) + 12 ))
+    # HeaderProtection требует S1..S4 >= 12. При RandomTrailers официальная рекомендация —
+    # одинаковые S1..S4: иначе размеры могут быть неверно классифицированы на приёме.
+    # 12..20 оставляет запас до MTU 1280 и сохраняет условия старого генератора.
+    s=$(( (RANDOM % 9) + 12 ))
     install -m 600 "$tpl" "$cfg.tmp"
     sed -i -e "s|^PrivateKey = __GENERATED__|PrivateKey = ${priv}|" \
            -e "s|^HeaderProtectionKey = __GENERATED__|HeaderProtectionKey = ${hpk}|" \
@@ -278,18 +337,23 @@ stage_awg() {
            -e "s|^ListenPort = .*|ListenPort = ${AWG_PORT}|" \
            -e "s|10\.66\.0\.0/24|${AWG_NET}|g" \
            -e "s|-o __UPLINK__|-o ${UPLINK}|g" \
-           -e "s|^S1 = .*|S1 = ${s1}|" -e "s|^S2 = .*|S2 = ${s2}|" \
-           -e "s|^S3 = .*|S3 = ${s3}|" -e "s|^S4 = .*|S4 = ${s4}|" "$cfg.tmp"
+           -e "s|^S1 = .*|S1 = ${s}|" -e "s|^S2 = .*|S2 = ${s}|" \
+           -e "s|^S3 = .*|S3 = ${s}|" -e "s|^S4 = .*|S4 = ${s}|" "$cfg.tmp"
     mv "$cfg.tmp" "$cfg"; chmod 600 "$cfg"; unset priv hpk
     log "создан $cfg (секреты не печатаются): $(grep -oE '^[A-Za-z0-9]+' "$cfg" | tr '\n' ' ')"
   fi
 
-  # Порядок: сначала конфиг, потом юнит. Руками интерфейс не поднимать:
+  # Порядок (§11.3.2): сначала конфиг, потом юнит. Руками интерфейс не поднимать (§11.3.3):
   # awg-quick up при живом awg0 даёт exit 1 и вешает юнит в failed. При --force-config нужен
   # restart — новый HeaderProtectionKey к уже поднятому интерфейсу сам не применяется.
   systemctl reset-failed "awg-quick@${AWG_IF}.service" 2>/dev/null || true
-  if [[ $FORCE_CONFIG == 1 ]]; then
+  if [[ $FORCE_CONFIG == 1 || $config_changed == 1 ]]; then
     systemctl restart "awg-quick@${AWG_IF}.service"
+    # Перезапуск awg-quick очищает peer'ов из рантайма. На уже установленной панели
+    # повторно применяем drop-in'ы; при первом bootstrap юнита ещё нет.
+    if [[ -f /etc/systemd/system/awg-panel-peers.service ]]; then
+      systemctl restart awg-panel-peers.service
+    fi
   elif ! systemctl is-active --quiet "awg-quick@${AWG_IF}.service"; then
     systemctl start "awg-quick@${AWG_IF}.service"
   fi
@@ -300,6 +364,10 @@ verify_awg() {
   ck "интерфейс $AWG_IF поднят"       ip link show "$AWG_IF"
   ck "адрес $AWG_GW на $AWG_IF"       bash -c "ip -4 -o addr show $AWG_IF | grep -q '$AWG_GW/'"
   ck "слушает udp/$AWG_PORT"          listens_udp "$AWG_PORT"
+  ck "AWG 3.1 HeaderProtection включён" bash -c "awg show $AWG_IF header-protection-key | grep -q ."
+  ck "AWG 3.1 ContentPadding включён"   bash -c "awg show $AWG_IF content-padding-addition | grep -qv '^0-0$'"
+  ck "AWG 3.1 RandomTrailers включён"   bash -c "awg show $AWG_IF random-trailers | grep -qx on"
+  ck "AWG 3.1 DisableCookies включён"   bash -c "awg show $AWG_IF disable-cookies | grep -qx on"
   ck "MASQUERADE для $AWG_NET"        bash -c "iptables -t nat -S POSTROUTING | grep -qF '$AWG_NET'"
   ck "ListenPort в рантайме = $AWG_PORT" bash -c "test \$(awg show $AWG_IF listen-port) = $AWG_PORT"
   ck "юнит включён"                    unit_enabled "awg-quick@${AWG_IF}.service"
@@ -444,7 +512,7 @@ stage_telemt() {
            -e "s|^port = .*|port = ${TELEMT_PORT}|" \
            -e "s|^tls_domain = .*|tls_domain = \"${TLS_DOMAIN}\"|" "$conf"
     unset token boot
-    # НЕ root:telemt, а telemt:telemt: Control API пишет конфиг атомарной заменой,
+    # НЕ root:telemt, а telemt:telemt (§13.3): Control API пишет конфиг атомарной заменой,
     # и при чужом владельце отвечает internal_error, молча не добавив клиента.
     chown telemt:telemt "$conf"; chmod 640 "$conf"
   fi
@@ -471,6 +539,58 @@ verify_telemt() {
   ck "Control API на loopback"             waits_addr "$TELEMT_API"
   ck "/v1/users отвечает 200"              is_http MTPROTO_API_TOKEN "http://$TELEMT_API/v1/users" 200
   ck_warn "движок не ругается на конфиг"   bash -c "! journalctl -u telemt --since -10min --no-pager | grep -q 'Invalid config'"
+}
+
+# ---------------------------------------------------------------- этап mtproxyl
+stage_mtproxyl() {
+  note "этап mtproxyl: MTProxyL только как набор host-фиксов (Reanimator + Zapret2)"
+  local inst=/tmp/mtproxyl-install.sh
+  curl -fsSL -o "$inst" https://raw.githubusercontent.com/Liafanx/MTProxyL/main/install.sh
+  local actual
+  actual=$(sha256sum "$inst" | awk '{print $1}')
+  [[ $actual == "$MTPROXYL_INSTALLER_SHA256" ]] || abort "sha256 установщика MTProxyL = $actual, ждали $MTPROXYL_INSTALLER_SHA256. Upstream изменился: сверьте вручную и поправьте пин — непроверенный скрипт от root не запускаем"
+  # §14.1: без аргументов стартует мастер, где по умолчанию Manager (свой telemt, отбирание 443).
+  # Аргументы после -- уходят в `mtproxyl install`, а --help завершает его до установки:
+  # файлы в /opt/mtproxyl есть, мастера нет.
+  bash "$inst" -- --help >/dev/null 2>&1 || true
+  command -v mtproxyl >/dev/null || abort "после установщика нет команды mtproxyl"
+
+  # umask 077 всего скрипта доходил и сюда: MTProxyL создал /opt/mtproxyl-zapret2 как 0700, а
+  # nfqws2 после --uid=65534 читает lua уже от nobody → «LUA file … not accessible», exit 1 и
+  # полный откат этапа (09.11: четыре провала mtproxyl из-за одной унаследованной umask).
+  # Дерево не секретное — бинарники и lua, — поэтому права выставляются явно и до, и во время.
+  if [[ -d /opt/mtproxyl-zapret2 ]]; then
+    chmod -R u+rwX,go+rX /opt/mtproxyl-zapret2
+  fi
+  (
+    umask 022
+    MTPROXYL_ASSUME_YES=1 mtproxyl mode reanimator 2>&1 | sed 's/^/    /' || true
+    mtproxyl status 2>&1 | sed -n '1,12p;s/^/    /'
+    # Вывод не глушим: `|| true` без него превращает отказ Zapret2 в молчаливый пропуск, и на живом
+    # узле (09.11) причину «служба не активна» пришлось искать вручную.
+    MTPROXYL_ASSUME_YES=1 mtproxyl nft zapret2 2>&1 | sed 's/^/    /' || true
+  )
+  warn "после Zapret2 обязана быть пересчитана гранулярность окна (win ACK, §14.2):"
+  warn '  `mtproxyl nft zapret2-wscale` только показывает; если ACK остался 10 — обхода по факту нет'
+}
+nft_queue_packets() { nft list chain ip MTProtoL postrouting 2>/dev/null | grep -E "tcp sport $TELEMT_PORT" | grep -oE 'counter packets [0-9]+' | awk '{print $3}'; }
+# nfqws2 читает lua уже после --uid=65534, поэтому права на /opt/mtproxyl-zapret2 проверяем от его
+# лица: у root любой файл «читается», и единственной подсказкой остаётся «служба не активна» (09.11).
+zapret2_lua_readable_by_nobody() {
+  local f
+  for f in /opt/mtproxyl-zapret2/lua/*.lua; do
+    setpriv --reuid="$(id -u nobody)" --regid="$(id -g nobody)" --clear-groups test -r "$f" || return 1
+  done
+}
+verify_mtproxyl() {
+  ck "режим Reanimator"                   bash -c "mtproxyl status 2>&1 | grep -qi reanimator"
+  ck "цель — наш конфиг движка"            bash -c "mtproxyl status 2>&1 | grep -q '/etc/telemt/telemt.toml'"
+  ck "служба zapret2 активна"              unit_active mtproxyl-zapret2
+  ck "nfqws2 после смены UID читает lua"   zapret2_lua_readable_by_nobody
+  ck "nft-таблица MTProtoL есть"            nft list table ip MTProtoL
+  ck "интерфейс $AWG_IF выведен из очереди" bash -c "nft list chain ip MTProtoL postrouting | grep -q \"oifname \\\"$AWG_IF\\\"\""
+  ck "sysctl tcp_tw_reuse = 1"             test "$(sysctl -n net.ipv4.tcp_tw_reuse)" = 1
+  ck_warn "движок после Zapret2 не перезапускался" bash -c "test \$(systemctl show telemt -p NRestarts --value) -le 2"
 }
 
 # ---------------------------------------------------------------- этап fail2ban
@@ -562,6 +682,7 @@ do_check() {
   ss -tulnp | grep -vE '127\.0\.0\.1|\[::1\]|127\.0\.0\.53' | sed 's/^/    /'
   note "сверка"
   echo "  ключи agent.conf (только имена): $(conf_keys)"
+  echo "  очередь Zapret2: пакетов через правило sport $TELEMT_PORT = $(nft_queue_packets || echo нет)"
   echo "  диск: $(df -h / | awk 'NR==2{print $4" свободно из "$2", занято "$5}')"
   echo "  бэкапы: $(ls -1 /var/backups/awg-panel 2>/dev/null | wc -l) архивов (retention 7)"
   echo "  пароль администратора: $SECRETS_DIR/admin-password.txt (0600)"
@@ -607,7 +728,7 @@ main() {
   else
     do_check || warn "есть непройденные проверки — см. [FAIL] и [ВНИМ]"
     print_access
-    log "Дальше: создать первого клиента в каждом протоколе и проверить выдаваемые профили (docs/install.md, чек-лист приёмки)."
+    log "Дальше: создать первого клиента в каждом протоколе и проверить выдаваемые профили (§1 runbook)."
   fi
 }
 

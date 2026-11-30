@@ -190,12 +190,12 @@ def test_hy2_counts_connections_with_russian_plurals(presence: Presence, host: F
     host.traffic = {"anna": {"tx": 1024, "rx": 2048}}
     presence.sample()
 
-    assert presence.hy2_state("anna")["detail"] == "1 соединение · ↓ 1 КБ · ↑ 2 КБ"
-    assert "2 соединения" in presence.hy2_state("boris")["detail"]
-    assert "7 соединений" in presence.hy2_state("vitja")["detail"]
+    assert presence.hy2_state("anna")["detail"] == "1 устройство · ↓ 1 КБ · ↑ 2 КБ"
+    assert "2 устройства" in presence.hy2_state("boris")["detail"]
+    assert "7 устройств" in presence.hy2_state("vitja")["detail"]
     assert presence.hy2_state("boris")["state"] == "online"
     assert presence.hy2_state("olga")["badge"] == BADGES["offline"]
-    assert presence.hy2_state("olga")["detail"] == "нет соединений"
+    assert presence.hy2_state("olga")["detail"] == "нет активных устройств"
     assert presence.hy2_state("нет-такого-клиента")["badge"] == BADGES["offline"]
 
 

@@ -32,7 +32,7 @@ class AwgAdapter:
         self.socket_path = Path(socket_path)
         self.timeout = timeout
 
-    def request(self, operation: str, **payload: str) -> dict:
+    def request(self, operation: str, **payload: object) -> dict:
         if not hasattr(socket, "AF_UNIX"):
             return {"error": "host-side adapter is unavailable"}
         try:
@@ -40,7 +40,7 @@ class AwgAdapter:
                 client.settimeout(self.timeout)
                 client.connect(str(self.socket_path))
                 client.sendall((json.dumps({"operation": operation, **payload}) + "\n").encode())
-                data = client.recv(262144).decode()
+                data = client.recv(8 * 1024 * 1024).decode()
         except (OSError, ValueError):
             return {"error": "host-side adapter is unavailable"}
         try:

@@ -97,6 +97,10 @@ config_value() {
 }
 
 install_host_side() {
+  if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+    apt-get update
+    apt-get install -y python3-yaml
+  fi
   install -d -m 700 "$LIB_DIR" "$HOST_DIR"
   install -m 700 "$APP_DIR/host-agent/agent.py" "$LIB_DIR/agent.py"
   install -m 700 "$APP_DIR/host-agent/backup.py" "$LIB_DIR/backup.py"

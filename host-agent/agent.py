@@ -20,13 +20,17 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 from urllib import error as urlerror
 from urllib import request as urlrequest
+
+import yaml
 
 
 CONFIG_PATH_DEFAULT = Path("/etc/awg-panel/agent.conf")
@@ -55,6 +59,7 @@ DEFAULTS = {
     "HYSTERIA_SNI": "",
     "HYSTERIA_STATS_URL": "",
     "HYSTERIA_STATS_SECRET": "",
+    "HYSTERIA_BIN": "/usr/local/bin/hysteria",
     "MTPROTO_API_URL": "",
     "MTPROTO_API_TOKEN": "",
     "MTPROTO_SERVICE": "telemt",
@@ -124,6 +129,7 @@ class Config:
     hysteria_sni: str
     hysteria_stats_url: str
     hysteria_stats_secret: str
+    hysteria_bin: Path
     mtproto_api_url: str
     mtproto_api_token: str
     mtproto_service: str
@@ -203,6 +209,7 @@ def load_config(path: Path = CONFIG_PATH_DEFAULT) -> Config:
         hysteria_sni=values["HYSTERIA_SNI"],
         hysteria_stats_url=values["HYSTERIA_STATS_URL"].strip(),
         hysteria_stats_secret=values["HYSTERIA_STATS_SECRET"].strip(),
+        hysteria_bin=Path(values["HYSTERIA_BIN"]),
         mtproto_api_url=values["MTPROTO_API_URL"].strip(),
         mtproto_api_token=values["MTPROTO_API_TOKEN"].strip(),
         mtproto_service=values["MTPROTO_SERVICE"].strip(),
@@ -311,6 +318,31 @@ class Agent:
             line
             for line in lines
             if "=" in line and not line.lstrip().startswith(("Address", "ListenPort", "PrivateKey", "Post"))
+        ]
+
+    def client_interface_section(self) -> list[str]:
+        """Copy shared tunnel parameters and vary client-local obfuscation knobs.
+
+        Jc/Jmin/Jmax and ContentPaddingAddition are interpreted locally by each
+        endpoint; they do not need to match the server. Per-client values avoid
+        giving every generated profile the same junk-packet and padding pattern.
+        Shared S1-S4 and HeaderProtectionKey remain byte-for-byte identical.
+        """
+        jmin = 32 + secrets.randbelow(65)  # 32..96
+        jmax = 700 + secrets.randbelow(401)  # 700..1100, below MTU 1280
+        padding_min = 8 + secrets.randbelow(9)  # 8..16
+        padding_max = 32 + secrets.randbelow(33)  # 32..64
+        values = {
+            "Jc": str(4 + secrets.randbelow(7)),  # 4..10
+            "Jmin": str(jmin),
+            "Jmax": str(max(jmax, jmin + 1)),
+            "ContentPaddingAddition": f"{padding_min}-{padding_max}",
+        }
+        lines = self.interface_section()
+        return [
+            f"{line.partition('=')[0].strip()} = {values[line.partition('=')[0].strip()]}"
+            if line.partition("=")[0].strip() in values else line
+            for line in lines
         ]
 
     def managed_peers(self) -> list[dict[str, str]]:
@@ -445,7 +477,7 @@ class Agent:
                     f"PrivateKey = {private_key}",
                     f"Address = {address}/32",
                     f"DNS = {self.config.client_dns}",
-                    *self.interface_section(),
+                    *self.client_interface_section(),
                     "",
                     "[Peer]",
                     f"PublicKey = {server_key}",
@@ -589,16 +621,29 @@ class Agent:
             result["error"] = str(failure)
         return result
 
-    def stats_fetch(self, path: str) -> dict:
-        """Один запрос к Traffic Stats API hysteria2: secret уходит в Authorization как есть."""
+    def stats_request(self, path: str, method: str = "GET", body: object | None = None) -> dict:
+        """Запрос к фиксированным endpoint Traffic Stats API, без произвольного URL от панели."""
+        if path not in {"/online", "/traffic", "/dump/streams", "/kick"}:
+            raise AgentError("unsupported Hysteria2 stats endpoint")
+        if method not in ({"GET"} if path != "/kick" else {"POST"}):
+            raise AgentError("unsupported Hysteria2 stats method")
         url = f"{self.config.hysteria_stats_url.rstrip('/')}{path}"
         headers = {"Authorization": self.config.hysteria_stats_secret} if self.config.hysteria_stats_secret else {}
-        request = urlrequest.Request(url, headers=headers)
+        payload = json.dumps(body).encode() if body is not None else None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        request = urlrequest.Request(url, data=payload, headers=headers, method=method)
         with urlrequest.urlopen(request, timeout=self.config.command_timeout) as response:  # noqa: S310 - fixed config URL
-            payload = json.loads(response.read(262144).decode("utf-8", "replace"))
+            raw = response.read(8 * 1024 * 1024 if path == "/dump/streams" else 262144).decode("utf-8", "replace")
+        if not raw.strip() and method == "POST":
+            return {}
+        payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise AgentError(f"{path} ответил не объектом JSON")
         return payload
+
+    def stats_fetch(self, path: str) -> dict:
+        return self.stats_request(path)
 
     def hy2_stats(self) -> dict[str, object]:
         """Онлайн и трафик клиентов hysteria2 по именам, которое вернул /authenticate.
@@ -627,7 +672,304 @@ class Agent:
             for name, entry in traffic.items()
             if isinstance(entry, dict) and isinstance(entry.get("tx"), int) and isinstance(entry.get("rx"), int)
         }
+        try:
+            result["server_started_at"] = self._run([
+                str(self.config.systemctl_bin), "show", "-p", "ActiveEnterTimestamp", "--value",
+                self.config.hysteria_service,
+            ]) or None
+        except AgentError:
+            result["server_started_at"] = None
         return result
+
+    def hy2_streams(self) -> dict[str, object]:
+        result: dict[str, object] = {"configured": bool(self.config.hysteria_stats_url), "streams": [],
+                                     "total_streams": 0, "error": None}
+        if not self.config.hysteria_stats_url:
+            result["error"] = "HYSTERIA_STATS_URL пуст: Traffic Stats API не настроен"
+            return result
+        try:
+            payload = self.stats_request("/dump/streams")
+        except (AgentError, urlerror.URLError, OSError, ValueError) as failure:
+            result["error"] = f"Traffic Stats API недоступен: {str(failure)[:200]}"
+            return result
+        streams = payload.get("streams", [])
+        if not isinstance(streams, list):
+            result["error"] = "/dump/streams: поле streams не является массивом"
+            return result
+        result["total_streams"] = len(streams)
+        result["streams"] = [
+            {key: row.get(key) for key in (
+                "state", "auth", "connection", "stream", "req_addr", "hooked_req_addr",
+                "tx", "rx", "initial_at", "last_active_at",
+            )}
+            for row in streams if isinstance(row, dict)
+        ][:5000]
+        return result
+
+    def hy2_kick(self, names: object) -> dict[str, object]:
+        if not self.config.hysteria_stats_url:
+            raise AgentError("HYSTERIA_STATS_URL пуст: Traffic Stats API не настроен")
+        if not isinstance(names, list) or not names or len(names) > 100:
+            raise AgentError("Hysteria2 kick expects 1-100 client names")
+        clients = [require_name(name) for name in names]
+        try:
+            self.stats_request("/kick", method="POST", body=clients)
+        except (AgentError, urlerror.URLError, OSError, ValueError) as failure:
+            raise AgentError(f"Hysteria2 kick failed: {str(failure)[:200]}") from failure
+        return {"kicked": clients}
+
+    @staticmethod
+    def _hy2_duration(value: object, field: str) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"(?:[1-9]\d{0,4})(?:ms|s|m|h)", value):
+            raise AgentError(f"{field}: duration must look like 2s, 500ms or 1m")
+        return value
+
+    @staticmethod
+    def _hy2_duration_seconds(value: str) -> float:
+        amount = int(re.match(r"\d+", value).group())
+        unit = value[len(str(amount)):]
+        return amount * {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[unit]
+
+    def hy2_config(self) -> dict[str, object]:
+        if not self.config.hysteria_config.is_file():
+            return {"configured": False, "error": "конфиг hysteria2 не найден"}
+        try:
+            data = yaml.safe_load(self.config.hysteria_config.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError) as failure:
+            return {"configured": True, "error": f"ошибка чтения YAML: {failure}"}
+        if not isinstance(data, dict):
+            return {"configured": True, "error": "корень config.yaml должен быть объектом"}
+        obfs = data.get("obfs") or {}
+        congestion = data.get("congestion") or {}
+        bandwidth = data.get("bandwidth") or {}
+        sniff = data.get("sniff") or {}
+        quic = data.get("quic") or {}
+        resolver = data.get("resolver") or {}
+        masquerade = data.get("masquerade") or {}
+        masquerade_proxy = masquerade.get("proxy") or {} if isinstance(masquerade, dict) else {}
+        resolver_type = resolver.get("type", "system") if isinstance(resolver, dict) else "system"
+        resolver_options = resolver.get(resolver_type, {}) if isinstance(resolver, dict) and resolver_type != "system" else {}
+        return {
+            "configured": True, "error": None,
+            "listen": data.get("listen"),
+            "obfs_type": obfs.get("type") if isinstance(obfs, dict) else None,
+            "congestion": congestion.get("type", "bbr") if isinstance(congestion, dict) else "bbr",
+            "bbr_profile": congestion.get("bbrProfile", "standard") if isinstance(congestion, dict) else "standard",
+            "bandwidth_up": bandwidth.get("up", "") if isinstance(bandwidth, dict) else "",
+            "bandwidth_down": bandwidth.get("down", "") if isinstance(bandwidth, dict) else "",
+            "disable_udp": bool(data.get("disableUDP", False)),
+            "udp_idle_timeout": data.get("udpIdleTimeout", "60s"),
+            "speed_test": bool(data.get("speedTest", False)),
+            "sniff_enabled": bool(sniff.get("enable", False)) if isinstance(sniff, dict) else False,
+            "sniff_timeout": sniff.get("timeout", "2s") if isinstance(sniff, dict) else "2s",
+            "quic_max_idle_timeout": quic.get("maxIdleTimeout", "30s") if isinstance(quic, dict) else "30s",
+            "quic_max_incoming_streams": quic.get("maxIncomingStreams", 1024) if isinstance(quic, dict) else 1024,
+            "quic_disable_path_mtu_discovery": bool(quic.get("disablePathMTUDiscovery", False)) if isinstance(quic, dict) else False,
+            "resolver_type": resolver_type,
+            "resolver_addr": resolver_options.get("addr", "") if isinstance(resolver_options, dict) else "",
+            "resolver_timeout": resolver_options.get("timeout", "4s") if isinstance(resolver_options, dict) else "4s",
+            "resolver_sni": resolver_options.get("sni", "") if isinstance(resolver_options, dict) else "",
+            "resolver_insecure": bool(resolver_options.get("insecure", False)) if isinstance(resolver_options, dict) else False,
+            "masquerade_type": masquerade.get("type") if isinstance(masquerade, dict) else None,
+            "masquerade_proxy_url": masquerade_proxy.get("url", "") if isinstance(masquerade_proxy, dict) else "",
+            # Hysteria's bool zero-value is false when rewriteHost is omitted.
+            "masquerade_rewrite_host": bool(masquerade_proxy.get("rewriteHost", False)) if isinstance(masquerade_proxy, dict) else False,
+        }
+
+    def hy2_apply_config(self, payload: object) -> dict[str, object]:
+        """Применить только поддерживаемые поля; backup + restart + rollback при ошибке."""
+        if not isinstance(payload, dict):
+            raise AgentError("Hysteria2 config payload must be an object")
+        allowed = {"congestion", "bbr_profile", "bandwidth_up", "bandwidth_down", "disable_udp",
+                   "udp_idle_timeout", "speed_test", "sniff_enabled", "sniff_timeout", "obfs_password",
+                   "quic_max_idle_timeout", "quic_max_incoming_streams", "quic_disable_path_mtu_discovery",
+                   "resolver_type", "resolver_addr", "resolver_timeout", "resolver_sni", "resolver_insecure",
+                   "masquerade_proxy_url", "masquerade_rewrite_host"}
+        if set(payload) - allowed:
+            raise AgentError("Hysteria2 config contains unsupported fields")
+        path = self.config.hysteria_config
+        if not path.is_file():
+            raise AgentError("конфиг hysteria2 не найден")
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError) as failure:
+            raise AgentError(f"cannot parse current Hysteria2 config: {failure}") from failure
+        if not isinstance(data, dict) or not isinstance(data.get("auth"), dict) or data["auth"].get("type") != "http":
+            raise AgentError("refusing to modify config: expected existing auth.type=http")
+        congestion = str(payload.get("congestion", "bbr"))
+        profile = str(payload.get("bbr_profile", "standard"))
+        if congestion not in {"bbr", "reno"} or profile not in {"standard", "conservative", "aggressive"}:
+            raise AgentError("unsupported congestion controller or BBR profile")
+        bandwidth: dict[str, str] = {}
+        for key in ("bandwidth_up", "bandwidth_down"):
+            value = str(payload.get(key, "")).strip().lower()
+            if value:
+                if not re.fullmatch(r"(?:0|[1-9]\d{0,8})\s*(?:bps|b|kbps|kb|k|mbps|mb|m|gbps|gb|g|tbps|tb|t)?", value):
+                    raise AgentError(f"{key}: use e.g. 20mbps or 20 mbps; empty or 0 means no limit")
+                bandwidth["up" if key.endswith("up") else "down"] = value
+        udp_timeout = self._hy2_duration(payload.get("udp_idle_timeout", "60s"), "udp_idle_timeout")
+        if not 2 <= self._hy2_duration_seconds(udp_timeout) <= 600:
+            raise AgentError("udp_idle_timeout must be between 2s and 600s")
+        sniff_timeout = self._hy2_duration(payload.get("sniff_timeout", "2s"), "sniff_timeout")
+        quic_timeout = self._hy2_duration(payload.get("quic_max_idle_timeout", "30s"), "quic_max_idle_timeout")
+        quic_timeout_seconds = self._hy2_duration_seconds(quic_timeout)
+        if not 4 <= quic_timeout_seconds <= 120:
+            raise AgentError("quic_max_idle_timeout must be between 4s and 120s")
+        max_streams = payload.get("quic_max_incoming_streams", 1024)
+        if not isinstance(max_streams, int) or isinstance(max_streams, bool) or not 8 <= max_streams <= 65535:
+            raise AgentError("quic_max_incoming_streams must be an integer from 8 to 65535")
+        resolver_type = str(payload.get("resolver_type", "system"))
+        if resolver_type not in {"system", "udp", "tcp", "tls", "https"}:
+            raise AgentError("unsupported resolver type")
+        resolver_addr = str(payload.get("resolver_addr", "")).strip()
+        resolver_timeout = self._hy2_duration(payload.get("resolver_timeout", "4s"), "resolver_timeout")
+        resolver_sni = str(payload.get("resolver_sni", "")).strip()
+        if resolver_type != "system":
+            if not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[1-9]\d{0,4}", resolver_addr):
+                raise AgentError("resolver_addr must be host:port or [IPv6]:port")
+            if int(resolver_addr.rsplit(":", 1)[1]) > 65535:
+                raise AgentError("resolver_addr port must not exceed 65535")
+            if resolver_type in {"tls", "https"} and not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", resolver_sni):
+                raise AgentError("TLS/HTTPS resolver requires a valid SNI hostname")
+        for key in ("disable_udp", "speed_test", "sniff_enabled", "quic_disable_path_mtu_discovery", "resolver_insecure"):
+            if key in payload and not isinstance(payload[key], bool):
+                raise AgentError(f"{key} must be boolean")
+        if "masquerade_rewrite_host" in payload and not isinstance(payload["masquerade_rewrite_host"], bool):
+            raise AgentError("masquerade_rewrite_host must be boolean")
+
+        masquerade_url = str(payload.get("masquerade_proxy_url", "")).strip()
+        if masquerade_url:
+            try:
+                parsed_masquerade_url = urlsplit(masquerade_url)
+                parsed_port = parsed_masquerade_url.port
+            except ValueError as failure:
+                raise AgentError("masquerade_proxy_url must be a valid HTTP(S) URL") from failure
+            if (parsed_masquerade_url.scheme not in {"http", "https"} or not parsed_masquerade_url.hostname
+                    or parsed_masquerade_url.username is not None or parsed_masquerade_url.password is not None
+                    or parsed_masquerade_url.fragment or any(char.isspace() for char in masquerade_url)
+                    or (parsed_port is not None and not 1 <= parsed_port <= 65535)):
+                raise AgentError("masquerade_proxy_url must be an HTTP(S) URL without credentials or fragment")
+
+        previous = path.read_bytes()
+        updated = dict(data)
+        updated["congestion"] = {"type": congestion, "bbrProfile": profile} if congestion == "bbr" else {"type": "reno"}
+        existing_bandwidth = updated.get("bandwidth") or {}
+        if not isinstance(existing_bandwidth, dict):
+            raise AgentError("existing bandwidth section must be a mapping")
+        merged_bandwidth = {key: value for key, value in existing_bandwidth.items() if key not in {"up", "down"}}
+        merged_bandwidth.update({key: value for key, value in bandwidth.items() if value.strip() != "0"})
+        if merged_bandwidth:
+            updated["bandwidth"] = merged_bandwidth
+        else:
+            updated.pop("bandwidth", None)
+        updated["disableUDP"] = bool(payload.get("disable_udp", False))
+        updated["udpIdleTimeout"] = udp_timeout
+        updated["speedTest"] = bool(payload.get("speed_test", False))
+        existing_sniff = updated.get("sniff") or {}
+        if not isinstance(existing_sniff, dict):
+            raise AgentError("existing sniff section must be a mapping")
+        sniff = dict(existing_sniff)
+        sniff.update({"enable": bool(payload.get("sniff_enabled", False)), "timeout": sniff_timeout})
+        updated["sniff"] = sniff
+        existing_quic = updated.get("quic") or {}
+        if not isinstance(existing_quic, dict):
+            raise AgentError("existing quic section must be a mapping")
+        quic = dict(existing_quic)
+        quic.update({
+            "maxIdleTimeout": quic_timeout,
+            "maxIncomingStreams": max_streams,
+            "disablePathMTUDiscovery": bool(payload.get("quic_disable_path_mtu_discovery", False)),
+        })
+        updated["quic"] = quic
+        if masquerade_url:
+            existing_masquerade = updated.get("masquerade") or {}
+            if not isinstance(existing_masquerade, dict):
+                raise AgentError("existing masquerade section must be a mapping")
+            masquerade_config = dict(existing_masquerade)
+            existing_proxy = masquerade_config.get("proxy") or {}
+            if not isinstance(existing_proxy, dict):
+                raise AgentError("existing masquerade.proxy section must be a mapping")
+            proxy_config = dict(existing_proxy)
+            proxy_config["url"] = masquerade_url
+            proxy_config["rewriteHost"] = bool(payload.get("masquerade_rewrite_host", proxy_config.get("rewriteHost", False)))
+            masquerade_config["type"] = "proxy"
+            masquerade_config["proxy"] = proxy_config
+            updated["masquerade"] = masquerade_config
+        if resolver_type == "system":
+            updated.pop("resolver", None)
+        else:
+            existing_resolver = updated.get("resolver") or {}
+            if not isinstance(existing_resolver, dict):
+                raise AgentError("existing resolver section must be a mapping")
+            resolver_config = dict(existing_resolver)
+            resolver_options = {"addr": resolver_addr, "timeout": resolver_timeout}
+            if resolver_type in {"tls", "https"}:
+                resolver_options.update({"sni": resolver_sni, "insecure": bool(payload.get("resolver_insecure", False))})
+            resolver_config["type"] = resolver_type
+            resolver_config[resolver_type] = resolver_options
+            updated["resolver"] = resolver_config
+        obfs_password = str(payload.get("obfs_password", ""))
+        if obfs_password:
+            if not 8 <= len(obfs_password) <= 256 or "\n" in obfs_password or "\r" in obfs_password:
+                raise AgentError("obfs_password must contain 8-256 characters without line breaks")
+            existing_obfs = updated.get("obfs") or {}
+            if not isinstance(existing_obfs, dict):
+                raise AgentError("existing obfs section must be a mapping")
+            obfs = dict(existing_obfs)
+            if obfs.get("type") != "salamander":
+                raise AgentError("obfs password rotation currently supports salamander only")
+            existing_salamander = obfs.get("salamander") or {}
+            if not isinstance(existing_salamander, dict):
+                raise AgentError("existing obfs.salamander section must be a mapping")
+            salamander = dict(existing_salamander)
+            salamander["password"] = obfs_password
+            obfs["salamander"] = salamander
+            updated["obfs"] = obfs
+
+        backup = path.with_name(f"{path.name}.{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000_000:09d}.bak")
+        backup.write_bytes(previous)
+        backup.chmod(0o600)
+        temporary = path.with_name(f".{path.name}.tmp")
+        temporary.write_text(yaml.safe_dump(updated, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        temporary.chmod(0o600)
+        os.replace(temporary, path)
+        try:
+            self._run([str(self.config.systemctl_bin), "restart", self.config.hysteria_service])
+            if self.service_state(self.config.hysteria_service) != "active":
+                raise AgentError("Hysteria2 service is not active after restart")
+            if self.config.hysteria_stats_url:
+                # systemd reports the unit active before Hysteria has necessarily bound
+                # its loopback Traffic Stats listener. Retry startup races instead of
+                # rolling back a valid config on the first connection-refused response.
+                last_failure: Exception | None = None
+                for attempt in range(10):
+                    try:
+                        self.stats_request("/online")
+                        last_failure = None
+                        break
+                    except (AgentError, urlerror.URLError, OSError, ValueError) as failure:
+                        last_failure = failure
+                        if attempt < 9:
+                            time.sleep(0.5)
+                if last_failure is not None:
+                    raise AgentError(f"Traffic Stats API did not become ready after restart: {last_failure}")
+        except (AgentError, OSError) as failure:
+            rollback = path.with_name(f".{path.name}.rollback")
+            rollback.write_bytes(previous)
+            rollback.chmod(0o600)
+            os.replace(rollback, path)
+            rollback_error = None
+            try:
+                self._run([str(self.config.systemctl_bin), "restart", self.config.hysteria_service])
+                if self.service_state(self.config.hysteria_service) != "active":
+                    raise AgentError("previous config restored but service is not active")
+            except (AgentError, OSError) as restore_failure:
+                rollback_error = str(restore_failure)
+            detail = f"Hysteria2 restart failed; previous config restored: {failure}"
+            if rollback_error:
+                detail += f"; rollback restart also failed: {rollback_error}"
+            raise AgentError(detail) from failure
+        return {"applied": True, "backup": str(backup), "service": self.config.hysteria_service}
 
     def fail2ban(self) -> dict[str, object]:
         if not self.config.fail2ban_bin.exists() and not shutil.which(str(self.config.fail2ban_bin)):
@@ -737,10 +1079,17 @@ class Agent:
             "service": self.config.hysteria_service,
             "state": None,
             "error": None,
+            "version": None,
         }
         if not self.config.hysteria_config.is_file():
             result["error"] = "конфиг hysteria2 не найден"
             return result
+        try:
+            version_text = self._run([str(self.config.hysteria_bin), "version"])
+        except AgentError:
+            version_text = ""
+        version_match = re.search(r"Version:\s*(\S+)", version_text)
+        result["version"] = version_match.group(1) if version_match else (version_text.splitlines()[0][:80] if version_text else None)
         text = self.config.hysteria_config.read_text(encoding="utf-8")
         listen = HYSTERIA_LISTEN.search(text)
         if listen:
@@ -1080,6 +1429,14 @@ class Agent:
                 return self.peers()
             if operation == "hy2_stats":
                 return self.hy2_stats()
+            if operation == "hy2_streams":
+                return self.hy2_streams()
+            if operation == "hy2_kick":
+                return self.hy2_kick(request.get("names"))
+            if operation == "hy2_config":
+                return self.hy2_config()
+            if operation == "hy2_apply_config":
+                return self.hy2_apply_config(request.get("config"))
             if operation == "create":
                 return self.create(request.get("name"))
             if operation == "enable":

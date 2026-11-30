@@ -5,3 +5,5 @@ __pycache__/
 .pytest-tmp/
 .venv/
 *.py[cod]
+.probe/
+.pytest-tmp-masq/

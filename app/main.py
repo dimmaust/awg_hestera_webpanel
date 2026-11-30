@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 import re
@@ -23,6 +23,7 @@ from .hy2 import client_address, is_local_auth_source
 from .presence import HANDSHAKE_TTL, POLL_SECONDS, TRAFFIC_WINDOW, Presence, human_bytes
 from .hy2 import link as hy2_link
 from .hy2 import new_password
+from .hy2_traffic import daily_history, daily_totals, record_snapshot
 from .security import hash_password, new_csrf_token, verify_password
 
 
@@ -198,12 +199,20 @@ def expire_users(settings: Settings) -> int:
                 disabled += 1
         # Ссылка hysteria2 живёт только в этой БД: истёкшую достаточно пометить,
         # сервера для отказа больше не будет (auth проверяет status при каждом handshake).
-        expired = conn.execute(
+        expired_names = [row["name"] for row in conn.execute(
+            "SELECT name FROM hysteria_user WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < ?",
+            (today,),
+        )]
+        conn.execute(
             "UPDATE hysteria_user SET status = 'disabled'"
             " WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < ?",
             (today,),
         )
-        disabled += expired.rowcount or 0
+        disabled += len(expired_names)
+    if expired_names:
+        kicked = adapter(settings).request("hy2_kick", names=expired_names)
+        if kicked.get("error"):
+            audit.record("HY2_EXPIRY_KICK_FAIL", "local", count=len(expired_names))
     return disabled
 
 
@@ -227,9 +236,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             while True:
                 await asyncio.sleep(POLL_SECONDS)
                 presence.sample()
+                if "hy2" not in presence.errors and presence.hy2_configured:
+                    record_snapshot(settings.database_path, {
+                        name: {"tx": row["tx"], "rx": row["rx"]}
+                        for name, row in presence.hy2_clients.items()
+                    }, server_started_at=presence.hy2_server_started_at)
 
         expire_users(settings)
         presence.sample()
+        if "hy2" not in presence.errors and presence.hy2_configured:
+            record_snapshot(settings.database_path, {
+                name: {"tx": row["tx"], "rx": row["rx"]}
+                for name, row in presence.hy2_clients.items()
+            }, server_started_at=presence.hy2_server_started_at)
         task = asyncio.create_task(expiry_loop())
         poller = asyncio.create_task(presence_loop())
         try:
@@ -484,6 +503,109 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
+    @app.get("/hysteria", response_class=HTMLResponse, response_model=None)
+    async def hysteria_page(request: Request) -> HTMLResponse | RedirectResponse:
+        if not signed_in(request):
+            return redirect_login()
+        expire_users(settings)
+        presence.refresh_if_stale()
+        links, node = hysteria_view()
+        for item in links:
+            item["live"] = presence.hy2_state(item["name"])
+        today = datetime.now(timezone.utc).date()
+        month_start = today.replace(day=1)
+        today_totals = daily_totals(settings.database_path, today.isoformat(), today.isoformat())
+        month_totals = daily_totals(settings.database_path, month_start.isoformat(), today.isoformat())
+        history_start = today - timedelta(days=29)
+        config = adapter(settings).request("hy2_config")
+        status = adapter(settings).status()
+        return templates.TemplateResponse(
+            request,
+            "hysteria.html",
+            {
+                "csrf": request.session["csrf"], "section": "hysteria", "back": HOME_BACK,
+                "interface": status.interface, "host_status": host_note(adapter(settings).request("settings")),
+                "links": links, "hy2": node, "config": config,
+                "today": today.isoformat(), "month_start": month_start.isoformat(),
+                "today_totals": today_totals, "month_totals": month_totals,
+                "history": daily_history(settings.database_path, history_start.isoformat(), today.isoformat()),
+                "hy2_error": presence.errors.get("hy2"),
+                "error": request.session.pop("flash", None),
+            },
+        )
+
+    @app.get("/docs/hysteria2-settings", response_class=HTMLResponse, response_model=None)
+    async def hysteria_settings_docs(request: Request) -> HTMLResponse | RedirectResponse:
+        if not signed_in(request):
+            return redirect_login()
+        return templates.TemplateResponse(
+            request,
+            "hysteria_settings.html",
+            {"csrf": request.session["csrf"], "section": "hysteria", "back": {"href": "/hysteria", "label": "← Hysteria2"},
+             "interface": None, "host_status": "HYSTERIA2 / СПРАВОЧНИК", "error": request.session.pop("flash", None)},
+        )
+
+    @app.get("/hysteria/streams", response_class=HTMLResponse, response_model=None)
+    async def hysteria_streams_page(request: Request, user: str = "") -> HTMLResponse | RedirectResponse:
+        if not signed_in(request):
+            return redirect_login()
+        snapshot = adapter(settings).request("hy2_streams")
+        streams = snapshot.get("streams") or []
+        if user:
+            streams = [item for item in streams if item.get("auth") == user]
+        return templates.TemplateResponse(
+            request, "hysteria_streams.html",
+            {"csrf": request.session["csrf"], "section": "hysteria", "back": {"href": "/hysteria", "label": "← Hysteria2"},
+             "interface": None, "host_status": "ХОСТ: Hysteria2", "streams": streams,
+             "selected_user": user, "snapshot": snapshot, "error": request.session.pop("flash", None)},
+        )
+
+    @app.post("/hysteria/config", response_model=None)
+    async def hysteria_config_apply(
+        request: Request,
+        congestion: str = Form("bbr"), bbr_profile: str = Form("standard"),
+        bandwidth_up: str = Form(""), bandwidth_down: str = Form(""),
+        disable_udp: str = Form("false"), udp_idle_timeout: str = Form("60s"),
+        speed_test: str = Form("false"), sniff_enabled: str = Form("false"),
+        sniff_timeout: str = Form("2s"), obfs_password: str = Form(""),
+        quic_max_idle_timeout: str = Form("30s"), quic_max_incoming_streams: int = Form(1024),
+        quic_disable_path_mtu_discovery: str = Form("false"),
+        resolver_type: str = Form("system"), resolver_addr: str = Form(""),
+        resolver_timeout: str = Form("4s"), resolver_sni: str = Form(""),
+        resolver_insecure: str = Form("false"), masquerade_proxy_url: str = Form(""),
+        masquerade_rewrite_host: str = Form("true"), csrf_token: str = Form(),
+    ):
+        if not signed_in(request):
+            return redirect_login()
+        if not csrf_is_valid(request, csrf_token):
+            return HTMLResponse("Invalid request", status_code=400)
+        payload = {
+            "congestion": congestion, "bbr_profile": bbr_profile,
+            "bandwidth_up": bandwidth_up.strip(), "bandwidth_down": bandwidth_down.strip(),
+            "disable_udp": disable_udp == "true", "udp_idle_timeout": udp_idle_timeout.strip(),
+            "speed_test": speed_test == "true", "sniff_enabled": sniff_enabled == "true",
+            "sniff_timeout": sniff_timeout.strip(),
+            "quic_max_idle_timeout": quic_max_idle_timeout.strip(),
+            "quic_max_incoming_streams": quic_max_incoming_streams,
+            "quic_disable_path_mtu_discovery": quic_disable_path_mtu_discovery == "true",
+            "resolver_type": resolver_type, "resolver_addr": resolver_addr.strip(),
+            "resolver_timeout": resolver_timeout.strip(), "resolver_sni": resolver_sni.strip(),
+            "resolver_insecure": resolver_insecure == "true",
+        }
+        if obfs_password.strip():
+            payload["obfs_password"] = obfs_password.strip()
+        if masquerade_proxy_url.strip():
+            payload["masquerade_proxy_url"] = masquerade_proxy_url.strip()
+            payload["masquerade_rewrite_host"] = masquerade_rewrite_host == "true"
+        result = adapter(settings).request("hy2_apply_config", config=payload)
+        if result.get("error"):
+            flash(request, f"Конфигурация Hysteria2 не применена: {result['error']}")
+        else:
+            audit.record("HY2_CONFIG_CHANGED", client_ip(request), backup=Path(result.get("backup", "")).name)
+            flash(request, "Конфигурация применена. Сервер перезапущен; резервная копия сохранена на узле.")
+            presence.sample()
+        return RedirectResponse("/hysteria", status_code=303)
+
     @app.get("/services", response_class=HTMLResponse, response_model=None)
     async def services_page(request: Request) -> HTMLResponse | RedirectResponse:
         if not signed_in(request):
@@ -683,22 +805,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         password = password.strip()
         if not PEER_NAME.match(name):
             flash(request, "Имя недоступно: 1-32 символа [A-Za-z0-9_-], начинается с буквы или цифры.")
-            return RedirectResponse("/users", status_code=303)
+            return RedirectResponse("/hysteria", status_code=303)
         if password and len(password) < 8:
             flash(request, "Пароль ссылки короче 8 символов — оставьте поле пустым, чтобы сгенерировать.")
-            return RedirectResponse("/users", status_code=303)
+            return RedirectResponse("/hysteria", status_code=303)
         if expires_at.strip():
             try:
                 expires_at = date.fromisoformat(expires_at.strip()).isoformat()
             except ValueError:
                 flash(request, "Дата окончания доступа указана в неверном формате.")
-                return RedirectResponse("/users", status_code=303)
+                return RedirectResponse("/hysteria", status_code=303)
         else:
             expires_at = None
         with connect(settings.database_path) as conn:
             if taken_names(conn, name, tuple(presence.mt_clients)):
                 flash(request, f"Имя {name} уже занято — оно используется в другом протоколе.")
-                return RedirectResponse("/users", status_code=303)
+                return RedirectResponse("/hysteria", status_code=303)
             try:
                 conn.execute(
                     "INSERT INTO hysteria_user (name, password, status, expires_at) VALUES (?, ?, 'active', ?)",
@@ -706,8 +828,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             except sqlite3.IntegrityError:
                 flash(request, "Такая ссылка уже есть — пароль повторяется с другим клиентом.")
-                return RedirectResponse("/users", status_code=303)
-        return RedirectResponse("/users", status_code=303)
+                return RedirectResponse("/hysteria", status_code=303)
+        return RedirectResponse("/hysteria", status_code=303)
 
     @app.post("/hysteria/{user_id}/{action}", response_model=None)
     async def hy2_action(request: Request, user_id: int, action: str, csrf_token: str = Form()):
@@ -718,7 +840,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if action not in {"enable", "disable", "delete", "rotate"}:
             return HTMLResponse("Unsupported action", status_code=404)
         with connect(settings.database_path) as conn:
-            if not conn.execute("SELECT 1 FROM hysteria_user WHERE id = ?", (user_id,)).fetchone():
+            user = conn.execute("SELECT name FROM hysteria_user WHERE id = ?", (user_id,)).fetchone()
+            if not user:
                 return HTMLResponse("User not found", status_code=404)
             if action == "delete":
                 conn.execute("DELETE FROM hysteria_user WHERE id = ?", (user_id,))
@@ -732,9 +855,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "UPDATE hysteria_user SET status = ? WHERE id = ?",
                     ("active" if action == "enable" else "disabled", user_id),
                 )
-        # Отключённый или удалённый клиент перестаёт проходить с следующего
-        # handshake; активные соединение досидит до переподключения.
-        return RedirectResponse("/users", status_code=303)
+        if action in {"disable", "delete", "rotate"}:
+            kicked = adapter(settings).request("hy2_kick", names=[user["name"]])
+            if kicked.get("error"):
+                flash(request, f"Доступ обновлён, но активную сессию {user['name']} не удалось завершить: {kicked['error']}")
+                audit.record("HY2_KICK_FAIL", client_ip(request), user=user["name"], action=action)
+            else:
+                audit.record("HY2_KICK_OK", client_ip(request), user=user["name"], action=action)
+                flash(request, f"Операция {action} выполнена; активные подключения {user['name']} завершены.")
+        audit.record("HY2_USER_ACTION", client_ip(request), user=user["name"], action=action)
+        return RedirectResponse("/hysteria", status_code=303)
 
     @app.get("/hysteria/{user_id}/qr", response_model=None)
     async def hy2_qr(request: Request, user_id: int):
